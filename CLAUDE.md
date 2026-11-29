@@ -90,6 +90,9 @@ and wiring.
 - **`reset.rs`** — tracks the 5-hour boundary and decides when to fire a reset
   ping. `Source::Api` = confirmed roll; `Source::Extrapolated` = projected during
   an API outage (a genuine guess). Both fire after a settle delay.
+- **`poll_log.rs`** — the poll log: one JSON line per usage-endpoint call
+  (timing, outcome, raw body, normalized windows), appended under `[poll]
+  log_dir` before anything is published. Output only; see the next section.
 - **`usage.rs`** — the HTTP client and window model; `mqtt.rs` — the rumqttc
   wrapper (connect, LWT, retained publish, rehydrate); `topics.rs` — topic-string
   construction and the serialized payload structs; `config.rs` — TOML config.
@@ -103,6 +106,10 @@ makes restarts free: `last_poll_at` comes off the broker, so a crash-looping uni
 counts cadence from when the API was *really* last called and cannot become a
 request flood. Anything that persists across runs must go through a retained
 topic, not disk.
+
+The one exception is the poll log (`poll_log.rs`): append-only output the
+daemon never reads back. Nothing the daemon decides may ever depend on a file
+it wrote.
 
 ### The other invariant: a request budget, not a poll schedule
 

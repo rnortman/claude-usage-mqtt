@@ -13,6 +13,9 @@
 //! TODO(agent-tree-second-publisher-and-reader): `ccc` is the only publisher
 //! and nothing reads `session/` or `ended`; the contract is unproven against a
 //! second implementation.
+//!
+//! TODO(usage-events-over-mqtt): no token usage is published here; the token
+//! series is only in each host's Claude Code transcripts.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};

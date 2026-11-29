@@ -115,13 +115,7 @@ pub fn credentials_path(config_dir: &Path) -> PathBuf {
 /// mtime marker but not this one.
 pub fn token_sha256(token: &str) -> String {
     use sha2::{Digest, Sha256};
-    use std::fmt::Write;
-    let digest = Sha256::digest(token.as_bytes());
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        write!(out, "{b:02x}").unwrap();
-    }
-    out
+    format!("{:x}", Sha256::digest(token.as_bytes()))
 }
 
 /// Read and classify a profile's credentials.

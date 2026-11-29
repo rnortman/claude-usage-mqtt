@@ -9,6 +9,7 @@ use tracing::{debug, error, info, warn};
 use crate::config::{Config, PollConfig, ProfileConfig};
 use crate::creds::{self, AuthState, Credentials};
 use crate::mqtt::{Link, Mqtt, Rehydrated};
+use crate::poll_log::{self, PollRecord};
 use crate::refresh;
 use crate::reset::ResetTracker;
 use crate::schedule::{self, Throttle};
@@ -1188,7 +1189,17 @@ impl Daemon {
         self.throttle.last_api_at = Some(now);
         self.profiles[idx].book.last_poll_at = Some(now);
 
-        match self.usage.fetch(&token).await {
+        let fetched = self.usage.fetch(&token).await;
+        // Before anything is published, so the line is on disk whether or not
+        // the broker takes the reading.
+        if let Some(dir) = self.cfg.poll.poll_log_dir() {
+            let record = PollRecord::new(&name, &fetched);
+            if let Err(e) = poll_log::append(dir, &record) {
+                warn!(profile = %name, path = %poll_log::day_file(dir, &record).display(),
+                      error = %e, "poll log append failed");
+            }
+        }
+        match fetched.result {
             Ok(snap) => {
                 self.throttle.on_success(&self.cfg.poll);
                 let p = &mut self.profiles[idx];

@@ -1645,3 +1645,233 @@ async fn cadence_ignores_the_hottest_weekly_window() {
     // followed the 97% weekly window this would be 120s.
     assert_eq!(snap["poll_interval_s"], 480);
 }
+
+/// Wait for a logged daemon's snapshot, then shut it down and join it.
+async fn stop_after_snapshot(
+    col: &Collector,
+    topic: &str,
+    h: tokio::task::JoinHandle<anyhow::Result<()>>,
+    tx: tokio::sync::watch::Sender<bool>,
+) {
+    assert!(
+        wait_for(|| col.json(topic).is_some()).await,
+        "no snapshot at {topic}"
+    );
+    let _ = tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), h)
+        .await
+        .expect("daemon did not shut down within 5s")
+        .unwrap()
+        .unwrap();
+}
+
+/// A successful poll leaves exactly one line in the poll log: the body as the
+/// endpoint sent it, the windows the snapshot published, and the time around
+/// the call — and the log costs no API call of its own.
+#[tokio::test]
+async fn a_successful_poll_appends_one_line_to_the_poll_log() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let broker = broker_or_skip!();
+    let mock = MockUsage::start().await;
+    let profs = Profiles::new();
+    let live = profs.add("live", 8);
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), broker.port, "pl1", 60, &[("live", live)]);
+
+    let col = Collector::start(broker.port, "pl1", "col-pl1").await;
+    run_daemon_for(&cfg, &mock.endpoint(), 2.0).await.unwrap();
+
+    let log_dir = poll_log_dir(dir.path(), "pl1");
+    let lines = read_poll_log(&log_dir);
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    let line = &lines[0];
+    assert_eq!(line["profile"], "live");
+    assert_eq!(line["outcome"], "ok");
+    assert_eq!(line["http_status"], 200);
+    assert!(line["server_date"].is_string(), "{line}");
+    assert!(line.get("error").is_none(), "{line}");
+    assert_eq!(
+        line["body"].as_str(),
+        mock.last_body().as_deref(),
+        "the body must be kept byte for byte"
+    );
+    let snap = col.json("pl1/profile/live/snapshot").expect("snapshot");
+    assert_eq!(line["windows"], snap["windows"]);
+    assert!(ts(&line["requested_at"]) <= ts(&line["responded_at"]));
+    assert_eq!(mock.call_count().await, 1, "the log must cost no API call");
+
+    let file = log_dir.join(
+        ts(&line["requested_at"])
+            .strftime("%Y-%m-%d.jsonl")
+            .to_string(),
+    );
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let dir_mode = std::fs::metadata(&log_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700);
+}
+
+/// Every failure the endpoint can hand back is logged with its outcome, its
+/// status and its body, and with no windows.
+#[tokio::test]
+async fn a_failed_poll_is_logged_with_its_outcome_and_body() {
+    let broker = broker_or_skip!();
+    let cases = [
+        ("pl2a", Mode::RateLimited, "rate_limited", 429),
+        ("pl2b", Mode::Garbage, "shape", 200),
+        ("pl2c", Mode::AuthReject, "auth", 401),
+    ];
+    for (prefix, mode, outcome, status) in cases {
+        let mock = MockUsage::start().await;
+        mock.set_mode(mode);
+        let profs = Profiles::new();
+        let live = profs.add("live", 8);
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = write_config(dir.path(), broker.port, prefix, 60, &[("live", live)]);
+        run_daemon_for(&cfg, &mock.endpoint(), 2.0).await.unwrap();
+
+        let lines = read_poll_log(&poll_log_dir(dir.path(), prefix));
+        assert_eq!(lines.len(), 1, "{prefix}: {lines:#?}");
+        let line = &lines[0];
+        assert_eq!(line["outcome"], outcome, "{prefix}: {line}");
+        assert_eq!(line["http_status"], status, "{prefix}: {line}");
+        assert_eq!(
+            line["body"].as_str(),
+            mock.last_body().as_deref(),
+            "{prefix}"
+        );
+        assert!(line["error"].is_string(), "{prefix}: {line}");
+        assert_eq!(line["windows"], serde_json::json!([]), "{prefix}: {line}");
+        assert_eq!(mock.call_count().await, 1, "{prefix}");
+    }
+}
+
+/// One line per API call, no more and no fewer, over several polls of two
+/// profiles with a failure among them.
+#[tokio::test]
+async fn the_poll_log_has_one_line_per_api_call() {
+    let broker = broker_or_skip!();
+    let mock = MockUsage::start().await;
+    let profs = Profiles::new();
+    let a = profs.add("a", 8);
+    let b = profs.add("b", 8);
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), broker.port, "pl3", 60, &[("a", a), ("b", b)]);
+
+    let col = Collector::start(broker.port, "pl3", "col-pl3").await;
+    // a takes the first slot; b is held off by the global spacing.
+    run_daemon_for(&cfg, &mock.endpoint(), 2.0).await.unwrap();
+    // The throttle opens again and b, never polled, takes the slot — and fails.
+    mock.set_mode(Mode::Garbage);
+    backdate(broker.port, "pl3", "a", &col).await;
+    run_daemon_for(&cfg, &mock.endpoint(), 2.0).await.unwrap();
+    mock.set_mode(Mode::Normal);
+    backdate(broker.port, "pl3", "b", &col).await;
+    run_daemon_for(&cfg, &mock.endpoint(), 2.0).await.unwrap();
+
+    let lines = read_poll_log(&poll_log_dir(dir.path(), "pl3"));
+    let calls = mock.call_count().await;
+    assert_eq!(calls, 3, "the scenario should make three calls");
+    assert_eq!(lines.len(), calls, "{lines:#?}");
+    let seen: Vec<(&str, &str)> = lines
+        .iter()
+        .map(|l| {
+            (
+                l["profile"].as_str().unwrap(),
+                l["outcome"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    // Each line names the profile that was polled when the mock answered it.
+    assert_eq!(seen[..2], [("a", "ok"), ("b", "shape")], "{seen:?}");
+    assert_eq!(seen[2].1, "ok", "{seen:?}");
+    for pair in lines.windows(2) {
+        assert!(ts(&pair[0]["requested_at"]) <= ts(&pair[1]["requested_at"]));
+    }
+}
+
+/// A profile with no usable token spends no call, so it writes no line.
+#[tokio::test]
+async fn an_unauthenticated_profile_writes_nothing_to_the_poll_log() {
+    let broker = broker_or_skip!();
+    let mock = MockUsage::start().await;
+    let profs = Profiles::new();
+    let stale = profs.add("stale", -100);
+    let live = profs.add("live", 8);
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(
+        dir.path(),
+        broker.port,
+        "pl4",
+        60,
+        &[("stale", stale), ("live", live)],
+    );
+
+    let col = Collector::start(broker.port, "pl4", "col-pl4").await;
+    run_daemon_for(&cfg, &mock.endpoint(), 2.5).await.unwrap();
+
+    assert_eq!(col.last("pl4/profile/stale/auth").as_deref(), Some("stale"));
+    let lines = read_poll_log(&poll_log_dir(dir.path(), "pl4"));
+    assert_eq!(mock.call_count().await, 1);
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    assert_eq!(lines[0]["profile"], "live");
+}
+
+/// A log directory that cannot be written is a warning, not a stall: the
+/// reading is published, the throttle is untouched, and the next poll happens.
+#[tokio::test]
+async fn an_unwritable_poll_log_does_not_stop_polling() {
+    let broker = broker_or_skip!();
+    let mock = MockUsage::start().await;
+    let profs = Profiles::new();
+    let live = profs.add("live", 8);
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), broker.port, "pl5", 60, &[("live", live)]);
+    let blocker = dir.path().join("a-file");
+    std::fs::write(&blocker, b"not a directory").unwrap();
+    set_poll_log(&cfg, true, Some(&blocker.join("polls")));
+
+    let col = Collector::start(broker.port, "pl5", "col-pl5").await;
+    let (h, tx, logs) = spawn_daemon_logged(&cfg, &mock.endpoint()).await.unwrap();
+    stop_after_snapshot(&col, "pl5/profile/live/snapshot", h, tx).await;
+
+    assert_fresh(&col.json("pl5/profile/live/snapshot").unwrap());
+    assert!(
+        logs.contains("poll log append failed"),
+        "the failure must be in the daemon's log"
+    );
+    let t = col.json("pl5/daemon/throttle").expect("throttle");
+    assert_eq!(t["spacing_s"], 60, "a log failure is not an API failure");
+
+    // The next due poll goes out as it would have.
+    backdate(broker.port, "pl5", "live", &col).await;
+    run_daemon_for(&cfg, &mock.endpoint(), 2.0).await.unwrap();
+    assert_eq!(mock.call_count().await, 2);
+    assert!(
+        blocker.is_file(),
+        "the blocking file must be left as it was"
+    );
+}
+
+/// `log = false`: polling is unchanged and nothing is written.
+#[tokio::test]
+async fn a_disabled_poll_log_writes_nothing() {
+    let broker = broker_or_skip!();
+    let mock = MockUsage::start().await;
+    let profs = Profiles::new();
+    let live = profs.add("live", 8);
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), broker.port, "pl6", 60, &[("live", live)]);
+    set_poll_log(&cfg, false, None);
+
+    let col = Collector::start(broker.port, "pl6", "col-pl6").await;
+    run_daemon_for(&cfg, &mock.endpoint(), 2.0).await.unwrap();
+
+    assert_fresh(&col.json("pl6/profile/live/snapshot").expect("snapshot"));
+    assert_eq!(mock.call_count().await, 1);
+    assert!(
+        !poll_log_dir(dir.path(), "pl6").exists(),
+        "a disabled log must not even create its directory"
+    );
+}

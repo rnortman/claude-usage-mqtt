@@ -4,6 +4,25 @@ All notable changes to claude-usage-mqtt are documented in this file.
 
 ## Unreleased
 
+- **The poll log.** After every usage-endpoint call the daemon appends one JSON
+  line to `<log_dir>/YYYY-MM-DD.jsonl` (UTC date): the profile, the local time
+  just before the request and just after the response, the outcome, the HTTP
+  status, the response's `Date` header, the response body exactly as received,
+  and the normalized windows. It is on by default, in
+  `$XDG_STATE_HOME/claude-usage-mqtt/polls` or
+  `~/.local/state/claude-usage-mqtt/polls`; two new `[poll]` keys, `log` and
+  `log_dir`, turn it off or move it. Written before anything is published, it
+  costs no API call and changes nothing the daemon does; a failed write is a
+  warning. `--check` prints the directory. The README's "The poll log" gives
+  the line format as a contract, and how to export the history that predates
+  it from the journal. Nothing changes on the wire. If you run the daemon with
+  a read-only home (the stricter sandbox, `refresh.enabled = false`), point
+  `poll.log_dir` somewhere writable or set `poll.log = false`, or every poll
+  logs a warning.
+- **Breaking for library users:** `claude_usage_mqtt::usage::UsageClient::fetch`
+  returns a `Fetched` — the classified `result` plus `requested_at`,
+  `responded_at`, `http_status`, `server_date` and the raw `body` — instead of
+  a bare `Result<UsageSnapshot, UsageError>`; the old value is its `result`.
 - **Credential expiries in the snapshot.** The per-profile snapshot gains two
   optional RFC 3339 fields read from the profile's `.credentials.json`:
   `access_token_expires_at` (`expiresAt`; the short-lived access token, which

@@ -47,6 +47,17 @@ backoff_decay_after = 3
 # requests sooner.
 reset_settle_s = 60
 
+# The poll log: one JSON line per usage-endpoint call, appended to
+# <log_dir>/YYYY-MM-DD.jsonl (UTC date) before anything is published — the
+# profile, the time just before the request and just after the response, the
+# outcome, the HTTP status and Date header, the response body exactly as
+# received, and the normalized windows. On by default. The daemon never reads
+# these files back; old days are yours to compress or move. log_dir must be
+# absolute (~ is expanded) and defaults to $XDG_STATE_HOME/claude-usage-mqtt/polls
+# when XDG_STATE_HOME is absolute, else ~/.local/state/claude-usage-mqtt/polls.
+# log = true
+# log_dir = "~/.local/state/claude-usage-mqtt/polls"
+
 [refresh]
 # Healing an expired access token. Claude Code renews a profile's token whenever
 # that profile is run, so the daemon runs it: the command below is launched with

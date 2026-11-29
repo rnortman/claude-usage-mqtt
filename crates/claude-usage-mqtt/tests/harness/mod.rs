@@ -211,6 +211,8 @@ pub struct MockState {
     pub weekly_utilization: f64,
     /// `resets_at` for the 5-hour window, as an offset from now.
     pub reset_in_s: i64,
+    /// The body of the most recent response, exactly as sent.
+    pub last_body: Option<String>,
 }
 
 impl Default for MockState {
@@ -220,6 +222,7 @@ impl Default for MockState {
             utilization: 42.5,
             weekly_utilization: 61.0,
             reset_in_s: 5 * 3600,
+            last_body: None,
         }
     }
 }
@@ -229,16 +232,17 @@ struct UsageResponder(Arc<Mutex<MockState>>);
 impl Respond for UsageResponder {
     fn respond(&self, _: &Request) -> ResponseTemplate {
         let st = self.0.lock().unwrap().clone();
-        match st.mode {
-            Mode::RateLimited => ResponseTemplate::new(429).set_body_raw(
-                r#"{"error":{"type":"rate_limit_error","message":"slow down"}}"#,
+        let (status, body, content_type) = match st.mode {
+            Mode::RateLimited => (
+                429,
+                r#"{"error":{"type":"rate_limit_error","message":"slow down"}}"#.to_string(),
                 "application/json",
             ),
-            Mode::Garbage => {
-                ResponseTemplate::new(200).set_body_raw("<html>nope</html>", "text/html")
-            }
-            Mode::AuthReject => ResponseTemplate::new(401).set_body_raw(
-                r#"{"error":{"type":"authentication_error","message":"token revoked"}}"#,
+            Mode::Garbage => (200, "<html>nope</html>".to_string(), "text/html"),
+            Mode::AuthReject => (
+                401,
+                r#"{"error":{"type":"authentication_error","message":"token revoked"}}"#
+                    .to_string(),
                 "application/json",
             ),
             Mode::Normal => {
@@ -258,9 +262,11 @@ impl Respond for UsageResponder {
                     st.utilization,
                     weekly_util = st.weekly_utilization,
                 );
-                ResponseTemplate::new(200).set_body_raw(body, "application/json")
+                (200, body, "application/json")
             }
-        }
+        };
+        self.0.lock().unwrap().last_body = Some(body.clone());
+        ResponseTemplate::new(status).set_body_raw(body, content_type)
     }
 }
 
@@ -316,6 +322,11 @@ impl MockUsage {
 
     pub fn set_weekly_utilization(&self, u: f64) {
         self.state.lock().unwrap().weekly_utilization = u;
+    }
+
+    /// The body of the most recent response, exactly as sent.
+    pub fn last_body(&self) -> Option<String> {
+        self.state.lock().unwrap().last_body.clone()
     }
 }
 
@@ -615,6 +626,48 @@ pub fn enable_refresh(cfg_path: &std::path::Path, command: &str, args: &[&str]) 
     std::fs::write(cfg_path, toml::to_string(&doc).unwrap()).unwrap();
 }
 
+/// Set `[poll] log` and `log_dir` in an already-written config, re-serialized
+/// the same way as `enable_refresh`. `log_dir = None` keeps the one
+/// `write_config` chose.
+pub fn set_poll_log(cfg_path: &std::path::Path, log: bool, log_dir: Option<&std::path::Path>) {
+    let mut doc: toml::Table = std::fs::read_to_string(cfg_path).unwrap().parse().unwrap();
+    let poll = doc
+        .get_mut("poll")
+        .and_then(toml::Value::as_table_mut)
+        .expect("write_config always writes [poll]");
+    poll.insert("log".into(), log.into());
+    if let Some(d) = log_dir {
+        poll.insert("log_dir".into(), d.display().to_string().into());
+    }
+    std::fs::write(cfg_path, toml::to_string(&doc).unwrap()).unwrap();
+}
+
+/// Every line of the poll log under `dir`, day files in name order. Empty when
+/// the directory does not exist.
+pub fn read_poll_log(dir: &std::path::Path) -> Vec<serde_json::Value> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries.map(|e| e.unwrap().path()).collect();
+    files.sort();
+    files
+        .iter()
+        .flat_map(|f| {
+            std::fs::read_to_string(f)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).expect("poll log line is JSON"))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// The poll-log directory `write_config` gives the daemon for `prefix`: under
+/// the test's own directory, so no test writes into the home directory.
+pub fn poll_log_dir(dir: &std::path::Path, prefix: &str) -> PathBuf {
+    dir.join(format!("polls-{prefix}"))
+}
+
 /// Write a config file and return its path.
 #[allow(clippy::too_many_arguments)]
 pub fn write_config(
@@ -638,9 +691,11 @@ min_api_interval_s = 60
 profile_min_interval_s = 60
 profile_max_interval_s = 480
 reset_settle_s = {settle_s}
+log_dir = "{log_dir}"
 
 {REFRESH_OFF}
-"#
+"#,
+        log_dir = poll_log_dir(dir, prefix).display()
     );
     for (name, path) in profiles {
         body.push_str(&format!(

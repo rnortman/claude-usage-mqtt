@@ -167,60 +167,111 @@ impl UsageClient {
         })
     }
 
-    pub async fn fetch(&self, access_token: &str) -> Result<UsageSnapshot, UsageError> {
-        let resp = self
+    /// One call to the endpoint: its classified result, plus what the poll log
+    /// keeps of the exchange — the time around it, the status, the `Date`
+    /// header and the raw body.
+    pub async fn fetch(&self, access_token: &str) -> Fetched {
+        let requested_at = Timestamp::now();
+        let sent = self
             .http
             .get(&self.endpoint)
             .bearer_auth(access_token)
             .header("anthropic-beta", OAUTH_BETA)
             .send()
-            .await
-            .map_err(|e| UsageError::Transport(e.to_string()))?;
+            .await;
+        let resp = match sent {
+            Ok(resp) => resp,
+            Err(e) => {
+                return Fetched {
+                    requested_at,
+                    responded_at: Timestamp::now(),
+                    http_status: None,
+                    server_date: None,
+                    body: None,
+                    result: Err(UsageError::Transport(e.to_string())),
+                };
+            }
+        };
 
         let status = resp.status();
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| UsageError::Transport(e.to_string()))?;
-
-        // Status first: a 429 body may not even be JSON, and mistaking one for a
-        // shape error would skip the backoff that keeps us out of the penalty box.
-        if status.as_u16() == 429 {
-            return Err(UsageError::RateLimited);
+        let server_date = resp
+            .headers()
+            .get(reqwest::header::DATE)
+            .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
+        let (body, result) = match resp.bytes().await {
+            Ok(bytes) => {
+                let result = classify(status, &String::from_utf8_lossy(&bytes));
+                (Some(bytes.to_vec()), result)
+            }
+            Err(e) => (None, Err(UsageError::Transport(e.to_string()))),
+        };
+        Fetched {
+            requested_at,
+            responded_at: Timestamp::now(),
+            http_status: Some(status.as_u16()),
+            server_date,
+            body,
+            result,
         }
-        if matches!(status.as_u16(), 401 | 403) {
-            return Err(UsageError::Auth(format!("HTTP {status}")));
-        }
-
-        let parsed: UsageResponse = serde_json::from_str(&body)
-            .map_err(|e| UsageError::Shape(format!("{e} (HTTP {status}, {} bytes)", body.len())))?;
-
-        if let Some(err) = parsed.error {
-            let kind = err.kind.unwrap_or_default();
-            let message = err.message.unwrap_or_default();
-            return match kind.as_str() {
-                "rate_limit_error" => Err(UsageError::RateLimited),
-                "authentication_error" | "permission_error" => {
-                    Err(UsageError::Auth(format!("{kind}: {message}")))
-                }
-                _ => Err(UsageError::Api { kind, message }),
-            };
-        }
-        if !status.is_success() {
-            return Err(UsageError::Transport(format!("HTTP {status}")));
-        }
-
-        let windows = normalize(&parsed);
-        if windows.is_empty() {
-            // A 200 that yields nothing recognizable is a shape change, not a
-            // legitimately empty account. Publishing "no windows" would silently
-            // look like healthy zero usage.
-            return Err(UsageError::Shape(
-                "no usable windows in a successful response".to_string(),
-            ));
-        }
-        Ok(UsageSnapshot { windows })
     }
+}
+
+/// What one call to the endpoint returned.
+#[derive(Debug)]
+pub struct Fetched {
+    /// The local clock immediately before the request was sent.
+    pub requested_at: Timestamp,
+    /// The local clock when the body had been read in full, or when the
+    /// failure was observed.
+    pub responded_at: Timestamp,
+    /// `None` when no response arrived.
+    pub http_status: Option<u16>,
+    /// The response's `Date` header, verbatim.
+    pub server_date: Option<String>,
+    /// The body as received; `None` when no body was read.
+    pub body: Option<Vec<u8>>,
+    pub result: Result<UsageSnapshot, UsageError>,
+}
+
+/// Classify a response from its status and body.
+fn classify(status: reqwest::StatusCode, body: &str) -> Result<UsageSnapshot, UsageError> {
+    // Status first: a 429 body may not even be JSON, and mistaking one for a
+    // shape error would skip the backoff that keeps us out of the penalty box.
+    if status.as_u16() == 429 {
+        return Err(UsageError::RateLimited);
+    }
+    if matches!(status.as_u16(), 401 | 403) {
+        return Err(UsageError::Auth(format!("HTTP {status}")));
+    }
+
+    let parsed: UsageResponse = serde_json::from_str(body)
+        .map_err(|e| UsageError::Shape(format!("{e} (HTTP {status}, {} bytes)", body.len())))?;
+
+    if let Some(err) = parsed.error {
+        let kind = err.kind.unwrap_or_default();
+        let message = err.message.unwrap_or_default();
+        return match kind.as_str() {
+            "rate_limit_error" => Err(UsageError::RateLimited),
+            "authentication_error" | "permission_error" => {
+                Err(UsageError::Auth(format!("{kind}: {message}")))
+            }
+            _ => Err(UsageError::Api { kind, message }),
+        };
+    }
+    if !status.is_success() {
+        return Err(UsageError::Transport(format!("HTTP {status}")));
+    }
+
+    let windows = normalize(&parsed);
+    if windows.is_empty() {
+        // A 200 that yields nothing recognizable is a shape change, not a
+        // legitimately empty account. Publishing "no windows" would silently
+        // look like healthy zero usage.
+        return Err(UsageError::Shape(
+            "no usable windows in a successful response".to_string(),
+        ));
+    }
+    Ok(UsageSnapshot { windows })
 }
 
 fn parse_ts(s: &Option<String>) -> Option<Timestamp> {

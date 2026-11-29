@@ -117,6 +117,48 @@ pub struct PollConfig {
     /// sooner.
     #[serde(default = "default_reset_settle")]
     pub reset_settle_s: u64,
+    /// The `log` key: whether to append one line per usage-endpoint call to
+    /// the poll log. Not the answer on its own: read `poll_log_dir()`.
+    #[serde(default = "default_poll_log")]
+    log: bool,
+    /// The `log_dir` key: directory of the poll log's daily files. Left unset
+    /// by serde; `load` fills in the default when `log` is on, so a config
+    /// parsed without `load` has no log directory and writes nothing.
+    #[serde(default)]
+    log_dir: Option<PathBuf>,
+}
+
+impl PollConfig {
+    /// Where the daemon appends its poll log, or `None` when it does not.
+    pub fn poll_log_dir(&self) -> Option<&Path> {
+        if self.log {
+            self.log_dir.as_deref()
+        } else {
+            None
+        }
+    }
+}
+
+const POLL_LOG_SUBDIR: &str = "claude-usage-mqtt/polls";
+
+/// The default poll-log directory: under `XDG_STATE_HOME` when that is an
+/// absolute path, otherwise under `~/.local/state`. `None` when neither gives
+/// an absolute path.
+pub fn default_poll_log_dir(
+    xdg_state_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(x) = xdg_state_home.map(Path::new)
+        && x.is_absolute()
+    {
+        return Some(x.join(POLL_LOG_SUBDIR));
+    }
+    let home = home.map(Path::new).filter(|h| h.is_absolute())?;
+    Some(home.join(".local/state").join(POLL_LOG_SUBDIR))
+}
+
+fn default_poll_log() -> bool {
+    true
 }
 
 fn default_reset_settle() -> u64 {
@@ -152,6 +194,8 @@ impl Default for PollConfig {
             backoff_max_s: default_backoff_max_s(),
             backoff_decay_after: default_backoff_decay_after(),
             reset_settle_s: default_reset_settle(),
+            log: default_poll_log(),
+            log_dir: None,
         }
     }
 }
@@ -167,6 +211,15 @@ pub struct ProfileConfig {
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
+        Self::load_with_env(path, |key| std::env::var_os(key))
+    }
+
+    /// `load`, with the environment variables that pick the default
+    /// `poll.log_dir` (`XDG_STATE_HOME`, `HOME`) read through `env`.
+    fn load_with_env(
+        path: &Path,
+        env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))?;
         let mut cfg: Config =
@@ -185,6 +238,18 @@ impl Config {
                 .display()
                 .to_string();
         }
+        cfg.poll.log_dir = match cfg.poll.log_dir.take() {
+            Some(dir) => Some(expand_tilde(&dir)),
+            None if cfg.poll.log => Some(
+                default_poll_log_dir(env("XDG_STATE_HOME").as_deref(), env("HOME").as_deref())
+                    .context(
+                        "poll.log is on but no default poll.log_dir can be resolved \
+                     (neither XDG_STATE_HOME nor HOME is an absolute path); \
+                     set poll.log_dir or poll.log = false",
+                    )?,
+            ),
+            None => None,
+        };
         cfg.validate()?;
         Ok(cfg)
     }
@@ -223,6 +288,16 @@ impl Config {
                 "poll.profile_min_interval_s ({}) exceeds profile_max_interval_s ({})",
                 poll.profile_min_interval_s,
                 poll.profile_max_interval_s
+            );
+        }
+        if let Some(dir) = &poll.log_dir
+            && !dir.is_absolute()
+        {
+            // Relative to whatever directory the daemon happens to start in,
+            // which under systemd is not the one the operator was in.
+            bail!(
+                "poll.log_dir must be an absolute path (got {})",
+                dir.display()
             );
         }
         let refresh = &self.refresh;
@@ -270,6 +345,12 @@ mod tests {
     /// being overwritten with the same value.
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// `Config::load` with a fixed environment for the default log directory,
+    /// so the tests that do not set variables never read the process's.
+    fn load(path: &Path) -> Result<Config> {
+        Config::load_with_env(path, |key| (key == "HOME").then(|| "/home/test".into()))
+    }
+
     fn write(dir: &tempfile::TempDir, body: &str) -> PathBuf {
         let p = dir.path().join("c.toml");
         std::fs::write(&p, body).unwrap();
@@ -287,7 +368,7 @@ config_dir = "/tmp/a"
     #[test]
     fn loads_minimal_config_with_defaults() {
         let d = tempfile::tempdir().unwrap();
-        let cfg = Config::load(&write(&d, MIN)).unwrap();
+        let cfg = load(&write(&d, MIN)).unwrap();
         assert_eq!(cfg.mqtt.port, 8883);
         assert!(cfg.mqtt.tls);
         assert_eq!(cfg.poll.min_api_interval_s, 60);
@@ -298,7 +379,7 @@ config_dir = "/tmp/a"
     fn rejects_sub_60s_api_interval() {
         let d = tempfile::tempdir().unwrap();
         let body = format!("{MIN}\n[poll]\nmin_api_interval_s = 30\n");
-        let err = Config::load(&write(&d, &body)).unwrap_err().to_string();
+        let err = load(&write(&d, &body)).unwrap_err().to_string();
         assert!(err.contains(">= 60"), "unexpected: {err}");
     }
 
@@ -306,7 +387,7 @@ config_dir = "/tmp/a"
     fn rejects_duplicate_profile_names() {
         let d = tempfile::tempdir().unwrap();
         let body = format!("{MIN}\n[[profile]]\nname = \"a\"\nconfig_dir = \"/tmp/b\"\n");
-        let err = Config::load(&write(&d, &body)).unwrap_err().to_string();
+        let err = load(&write(&d, &body)).unwrap_err().to_string();
         assert!(err.contains("duplicate"), "unexpected: {err}");
     }
 
@@ -320,14 +401,14 @@ host = "b"
 name = "a/+"
 config_dir = "/tmp/a"
 "#;
-        let err = Config::load(&write(&d, body)).unwrap_err().to_string();
+        let err = load(&write(&d, body)).unwrap_err().to_string();
         assert!(err.contains("topic-safe"), "unexpected: {err}");
     }
 
     #[test]
     fn rejects_empty_profile_list() {
         let d = tempfile::tempdir().unwrap();
-        let err = Config::load(&write(&d, "[mqtt]\nhost = \"b\"\n"))
+        let err = load(&write(&d, "[mqtt]\nhost = \"b\"\n"))
             .unwrap_err()
             .to_string();
         assert!(err.contains("nothing to monitor"), "unexpected: {err}");
@@ -338,7 +419,7 @@ config_dir = "/tmp/a"
         let d = tempfile::tempdir().unwrap();
         let body =
             format!("{MIN}\n[poll]\nprofile_min_interval_s = 500\nprofile_max_interval_s = 480\n");
-        let err = Config::load(&write(&d, &body)).unwrap_err().to_string();
+        let err = load(&write(&d, &body)).unwrap_err().to_string();
         assert!(
             err.contains("exceeds profile_max_interval_s"),
             "unexpected: {err}"
@@ -349,7 +430,7 @@ config_dir = "/tmp/a"
     fn rejects_empty_topic_prefix() {
         let d = tempfile::tempdir().unwrap();
         let body = "[mqtt]\nhost = \"b\"\ntopic_prefix = \"\"\n[[profile]]\nname = \"a\"\nconfig_dir = \"/tmp/a\"\n";
-        let err = Config::load(&write(&d, body)).unwrap_err().to_string();
+        let err = load(&write(&d, body)).unwrap_err().to_string();
         assert!(
             err.contains("topic_prefix must not be empty"),
             "unexpected: {err}"
@@ -360,7 +441,7 @@ config_dir = "/tmp/a"
     fn rejects_wildcard_in_topic_prefix() {
         let d = tempfile::tempdir().unwrap();
         let body = "[mqtt]\nhost = \"b\"\ntopic_prefix = \"claude/+/x\"\n[[profile]]\nname = \"a\"\nconfig_dir = \"/tmp/a\"\n";
-        let err = Config::load(&write(&d, body)).unwrap_err().to_string();
+        let err = load(&write(&d, body)).unwrap_err().to_string();
         assert!(
             err.contains("must not contain wildcards"),
             "unexpected: {err}"
@@ -376,7 +457,7 @@ config_dir = "/tmp/a"
         let d = tempfile::tempdir().unwrap();
 
         // Neither env nor file configured → anonymous broker.
-        let none_cfg = Config::load(&write(&d, MIN)).unwrap();
+        let none_cfg = load(&write(&d, MIN)).unwrap();
         assert_eq!(none_cfg.mqtt_password().unwrap(), None);
 
         // A password_file is read with its trailing newline stripped.
@@ -386,7 +467,7 @@ config_dir = "/tmp/a"
             "[mqtt]\nhost = \"b\"\npassword_file = \"{}\"\n[[profile]]\nname = \"a\"\nconfig_dir = \"/tmp/a\"\n",
             pw_path.display()
         );
-        let file_cfg = Config::load(&write(&d, &body)).unwrap();
+        let file_cfg = load(&write(&d, &body)).unwrap();
         assert_eq!(
             file_cfg.mqtt_password().unwrap().as_deref(),
             Some("filesecret")
@@ -404,7 +485,7 @@ config_dir = "/tmp/a"
     #[test]
     fn refresh_defaults_to_running_the_claude_cli() {
         let d = tempfile::tempdir().unwrap();
-        let cfg = Config::load(&write(&d, MIN)).unwrap();
+        let cfg = load(&write(&d, MIN)).unwrap();
         assert!(cfg.refresh.enabled);
         assert_eq!(cfg.refresh.command, "claude");
         assert_eq!(cfg.refresh.args, vec!["-p", "/usage"]);
@@ -418,7 +499,7 @@ config_dir = "/tmp/a"
         let body = format!(
             "{MIN}\n[refresh]\nenabled = false\ncommand = \"/opt/claude\"\nargs = [\"-p\", \"hi\"]\ntimeout_s = 5\nmin_interval_s = 30\n"
         );
-        let cfg = Config::load(&write(&d, &body)).unwrap();
+        let cfg = load(&write(&d, &body)).unwrap();
         assert!(!cfg.refresh.enabled);
         assert_eq!(cfg.refresh.command, "/opt/claude");
         assert_eq!(cfg.refresh.args, vec!["-p", "hi"]);
@@ -430,7 +511,7 @@ config_dir = "/tmp/a"
     fn rejects_enabled_refresh_without_a_command() {
         let d = tempfile::tempdir().unwrap();
         let body = format!("{MIN}\n[refresh]\ncommand = \"\"\n");
-        let err = Config::load(&write(&d, &body)).unwrap_err().to_string();
+        let err = load(&write(&d, &body)).unwrap_err().to_string();
         assert!(err.contains("refresh.command"), "unexpected: {err}");
     }
 
@@ -438,7 +519,7 @@ config_dir = "/tmp/a"
     fn rejects_zero_refresh_timeout() {
         let d = tempfile::tempdir().unwrap();
         let body = format!("{MIN}\n[refresh]\ntimeout_s = 0\n");
-        let err = Config::load(&write(&d, &body)).unwrap_err().to_string();
+        let err = load(&write(&d, &body)).unwrap_err().to_string();
         assert!(err.contains("timeout_s must be >= 1"), "unexpected: {err}");
     }
 
@@ -446,7 +527,7 @@ config_dir = "/tmp/a"
     fn rejects_zero_refresh_cooldown() {
         let d = tempfile::tempdir().unwrap();
         let body = format!("{MIN}\n[refresh]\nmin_interval_s = 0\n");
-        let err = Config::load(&write(&d, &body)).unwrap_err().to_string();
+        let err = load(&write(&d, &body)).unwrap_err().to_string();
         assert!(
             err.contains("min_interval_s must be >= 1"),
             "unexpected: {err}"
@@ -461,11 +542,11 @@ config_dir = "/tmp/a"
         // in this module.
         unsafe { std::env::set_var("HOME", "/home/test") };
         let body = format!("{MIN}\n[refresh]\ncommand = \"~/.local/bin/claude\"\n");
-        let cfg = Config::load(&write(&d, &body)).unwrap();
+        let cfg = load(&write(&d, &body)).unwrap();
         assert_eq!(cfg.refresh.command, "/home/test/.local/bin/claude");
 
         // A PATH lookup must stay a PATH lookup.
-        let cfg = Config::load(&write(&d, MIN)).unwrap();
+        let cfg = load(&write(&d, MIN)).unwrap();
         assert_eq!(cfg.refresh.command, "claude");
     }
 
@@ -475,7 +556,112 @@ config_dir = "/tmp/a"
         // not then insist on a command it will never run.
         let d = tempfile::tempdir().unwrap();
         let body = format!("{MIN}\n[refresh]\nenabled = false\ncommand = \"\"\ntimeout_s = 0\n");
-        assert!(Config::load(&write(&d, &body)).is_ok());
+        assert!(load(&write(&d, &body)).is_ok());
+    }
+
+    #[test]
+    fn poll_log_is_on_by_default() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = load(&write(&d, MIN)).unwrap();
+        assert!(cfg.poll.log);
+        assert_eq!(
+            cfg.poll.poll_log_dir(),
+            Some(Path::new("/home/test/.local/state/claude-usage-mqtt/polls"))
+        );
+    }
+
+    #[test]
+    fn load_resolves_the_default_log_dir_from_its_environment() {
+        let d = tempfile::tempdir().unwrap();
+        let p = write(&d, MIN);
+        let cfg = Config::load_with_env(&p, |key| match key {
+            "XDG_STATE_HOME" => Some("/var/state".into()),
+            _ => Some("/home/u".into()),
+        })
+        .unwrap();
+        assert_eq!(
+            cfg.poll.poll_log_dir(),
+            Some(Path::new("/var/state/claude-usage-mqtt/polls"))
+        );
+
+        let err = Config::load_with_env(&p, |key| (key == "HOME").then(|| "rel".into()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("no default poll.log_dir can be resolved"),
+            "unexpected: {err}"
+        );
+
+        // With the log off nothing needs resolving, so no usable HOME is fine.
+        let body = format!("{MIN}\n[poll]\nlog = false\n");
+        let cfg = Config::load_with_env(&write(&d, &body), |_| None).unwrap();
+        assert_eq!(cfg.poll.poll_log_dir(), None);
+    }
+
+    #[test]
+    fn default_poll_log_dir_prefers_an_absolute_xdg_state_home() {
+        use std::ffi::OsStr;
+        let home = Some(OsStr::new("/home/u"));
+        assert_eq!(
+            default_poll_log_dir(Some(OsStr::new("/var/state")), home),
+            Some(PathBuf::from("/var/state/claude-usage-mqtt/polls"))
+        );
+        // A relative or empty XDG_STATE_HOME is ignored, per the XDG spec.
+        for xdg in [None, Some(OsStr::new("rel/state")), Some(OsStr::new(""))] {
+            assert_eq!(
+                default_poll_log_dir(xdg, home),
+                Some(PathBuf::from(
+                    "/home/u/.local/state/claude-usage-mqtt/polls"
+                )),
+                "xdg = {xdg:?}"
+            );
+        }
+        assert_eq!(default_poll_log_dir(None, None), None);
+        assert_eq!(default_poll_log_dir(None, Some(OsStr::new("rel"))), None);
+    }
+
+    #[test]
+    fn expands_tilde_in_poll_log_dir() {
+        let d = tempfile::tempdir().unwrap();
+        let _env = ENV_LOCK.lock().unwrap();
+        // SAFETY: ENV_LOCK serializes this against the other env-touching tests
+        // in this module.
+        unsafe { std::env::set_var("HOME", "/home/test") };
+        let body = format!("{MIN}\n[poll]\nlog_dir = \"~/polls\"\n");
+        let cfg = load(&write(&d, &body)).unwrap();
+        assert_eq!(cfg.poll.poll_log_dir(), Some(Path::new("/home/test/polls")));
+    }
+
+    #[test]
+    fn rejects_a_relative_poll_log_dir() {
+        let d = tempfile::tempdir().unwrap();
+        let body = format!("{MIN}\n[poll]\nlog_dir = \"polls\"\n");
+        let err = load(&write(&d, &body)).unwrap_err().to_string();
+        assert!(
+            err.contains("poll.log_dir must be an absolute path"),
+            "unexpected: {err}"
+        );
+    }
+
+    #[test]
+    fn poll_log_off_leaves_no_log_dir() {
+        let d = tempfile::tempdir().unwrap();
+        let body = format!("{MIN}\n[poll]\nlog = false\n");
+        let cfg = load(&write(&d, &body)).unwrap();
+        assert!(!cfg.poll.log);
+        assert_eq!(cfg.poll.poll_log_dir(), None);
+
+        // An explicit directory with the log off is still not written to.
+        let body = format!("{MIN}\n[poll]\nlog = false\nlog_dir = \"/tmp/polls\"\n");
+        let cfg = load(&write(&d, &body)).unwrap();
+        assert_eq!(cfg.poll.poll_log_dir(), None);
+    }
+
+    #[test]
+    fn a_config_parsed_without_load_has_no_poll_log() {
+        let cfg: Config = toml::from_str(MIN).unwrap();
+        assert!(cfg.poll.log);
+        assert_eq!(cfg.poll.poll_log_dir(), None);
     }
 
     #[test]
@@ -492,7 +678,7 @@ host = "b"
 name = "a"
 config_dir = "~/.claude-profiles/a"
 "#;
-        let cfg = Config::load(&write(&d, body)).unwrap();
+        let cfg = load(&write(&d, body)).unwrap();
         assert_eq!(
             cfg.profiles[0].config_dir,
             PathBuf::from("/home/test/.claude-profiles/a")

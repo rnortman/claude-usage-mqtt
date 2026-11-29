@@ -304,9 +304,9 @@ so it flips to `offline` even if the daemon is killed. Without it you cannot tel
 "utilization really is still 12%" from "the daemon died three hours ago at 12%".
 
 While the broker is unreachable the daemon **pauses**: no API calls, no reset
-pings, nothing new queued. A reading it cannot publish would spend rate-limit
-budget for nothing, and its bookkeeping lives on the broker, so running ahead of
-it only creates state a crash would lose. The journal shows one `warn` when the
+pings, nothing new queued. Its bookkeeping lives on the broker, so running ahead
+of it only creates state a crash would lose — including the last-poll time that
+keeps a crash-looping unit from flooding the API. The journal shows one `warn` when the
 pause starts and one `info` when it ends.
 
 On reconnect the daemon repairs the tree. `daemon/status` is republished, because
@@ -445,6 +445,111 @@ neither reads nor clears it.
 **Run one daemon per prefix** — two daemons sharing a prefix already overwrite
 each other's `daemon/status` (one last will per connection) and `daemon/throttle`,
 and now they would clear each other's profiles as well.
+
+The one thing the daemon writes to disk is the [poll log](#the-poll-log), and it
+is not state: the daemon never reads it back.
+
+## The poll log
+
+After every call to the usage endpoint, whatever its outcome, the daemon appends
+one JSON line to `<log_dir>/YYYY-MM-DD.jsonl`, the date being the UTC date of
+the call's `requested_at`. It is written as soon as the response is in, before
+anything is published, so a reading reaches the file even when the broker does
+not take it. A profile with no usable token spends no call and writes no line:
+the log has exactly one line per API call.
+
+```json
+{"profile":"personal","requested_at":"2026-11-29T13:30:15.082Z","responded_at":"2026-11-29T13:30:15.411Z","outcome":"ok","http_status":200,"server_date":"Sun, 29 Nov 2026 13:30:15 GMT","body":"{\"five_hour\":{\"utilization\":48.0,…","windows":[{"key":"five_hour","label":"5-hour","utilization":48.0,"resets_at":"…"}]}
+```
+
+| Field | Meaning |
+|---|---|
+| `profile` | The profile polled. |
+| `requested_at` | The daemon's clock immediately before the request was sent. |
+| `responded_at` | Its clock when the body had been read, or the failure observed. The reading is valid somewhere between the two. |
+| `outcome` | `ok`, `rate_limited`, `auth`, `api`, `transport` or `shape`. |
+| `error` | What went wrong, as the journal would say it. Absent on `ok`. |
+| `http_status` | Absent when no response arrived. |
+| `server_date` | The response's `Date` header, verbatim — the API's clock, to the second, so the host's skew is measurable from the log itself. Absent when no response arrived. |
+| `body` | The response body exactly as received, as a JSON string: not re-parsed, so key order, number formatting and fields the daemon does not know survive. Present for every response whose body was read, 429s and non-JSON pages included. |
+| `body_hex` | Replaces `body` when the body is not valid UTF-8. |
+| `windows` | The normalized windows, as the snapshot publishes them. Empty unless `outcome` is `ok`. |
+
+**The format is a contract:** one object per line, fields are only ever added,
+and a reader ignores fields it does not know.
+
+```toml
+[poll]
+log = true                                          # the default
+log_dir = "~/.local/state/claude-usage-mqtt/polls"  # the default
+```
+
+`log_dir` defaults to `$XDG_STATE_HOME/claude-usage-mqtt/polls` when
+`XDG_STATE_HOME` is an absolute path, otherwise
+`~/.local/state/claude-usage-mqtt/polls`; it must be absolute, and `~` is
+expanded. `log = false` turns the log off. `--check` prints the directory and
+whether it exists yet, or names the path in the way when something that is not a
+directory blocks it.
+
+The file is the daemon's output and never its input. It does not read it back,
+and deleting or moving files changes nothing it does; past days' files are the
+operator's to compress, move or delete. The directory is created mode 0700 and
+each file mode 0600, since the body is the account's own usage report (the
+access token is a request header and is never in it). Each line is written with
+one append and synced before the daemon moves on; no file is held open, so a
+removed directory is recreated by the next call. A failed write is a `warn` in
+the journal naming the path, and nothing else changes: the reading is published
+and polling goes on. A write that fails partway (disk full) is cut back off the
+file, so a failed write leaves no partial line. The write is synchronous, so a `log_dir` on a filesystem
+that can hang (a network mount) can stall the daemon with it. Two daemons on one
+host need distinct `log_dir` values: a line does not name its prefix. A line is
+roughly a kilobyte or two, at most one a minute — under 3 MB a day.
+
+While the broker is unreachable the daemon makes no calls, so the log shows the
+outage as a gap between consecutive `requested_at` values.
+
+For a second copy off the daemon's host, `claude-usage --all watch >> file` on
+any host that reaches the broker records everything the daemon publishes as
+JSON lines — the normalized readings while it is connected, without the raw
+body, the timing around the call, or failed calls.
+
+**History from before the poll log.** It exists only in the daemon's journal on
+the host that ran the daemon: the `polled` lines (one per successful poll — the
+time, the profile and the 5-hour utilization, no other window) and the
+`5-hour window reset` lines (profile, boundary, source). journald drops its
+oldest entries once it reaches its size cap, so export it before that happens:
+
+```sh
+( umask 077; set -o pipefail
+  d=~/.local/state/claude-usage-mqtt/journal
+  f=$d/claude-usage-mqtt-$(hostname)-$(date -u +%Y%m%dT%H%M%SZ).json.zst
+  mkdir -p "$d" \
+    && journalctl --user -u claude-usage-mqtt -o json --no-pager | zstd -q -o "$f.partial" \
+    && mv "$f.partial" "$f" && echo "$f" )
+```
+
+The daemon's log lines carry colour codes, so in journald's JSON output
+`MESSAGE` is an array of byte values rather than a string, and a plain `grep`
+over the export finds nothing. Decode it first:
+
+```sh
+zstdcat "$f" | jq -r 'if (.MESSAGE|type)=="array" then (.MESSAGE|implode) else (.MESSAGE // "") end' | grep ' polled '
+```
+
+**What the poll log does not hold.** Per-request token counts. They exist only
+in the Claude Code transcripts on each host that ran a session, under each
+config directory's `projects/`. Claude Code deletes a transcript once it is
+older than `cleanupPeriodDays`, 30 days by default
+([`.claude` directory](https://code.claude.com/docs/en/claude-directory.md),
+[data usage](https://code.claude.com/docs/en/data-usage.md)), so on each host
+the transcripts must be copied out, or that setting raised in that host's
+Claude Code settings, before they age out; a transcript that aged out cannot be
+recovered and its token counts are gone. A transcript's path need not identify
+the account — config directories may share one `projects` directory — so the
+join from a transcript to its account is in the logs of the harness that
+launched the session. The agent tree's session record carries it too
+(`account`, and `session` on the `ended` record), but nothing in this
+repository keeps those records.
 
 ## The agent tree
 

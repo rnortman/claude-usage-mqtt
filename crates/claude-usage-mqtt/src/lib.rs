@@ -7,6 +7,7 @@ pub mod config;
 pub mod creds;
 pub mod daemon;
 pub mod mqtt;
+pub mod poll_log;
 pub mod refresh;
 pub mod reset;
 pub mod schedule;

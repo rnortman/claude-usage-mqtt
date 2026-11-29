@@ -31,13 +31,16 @@ RestartSec=10
 # with ENOENT on every attempt.
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 
-# The daemon itself only reads; the credential refresh runs the profile's own
-# Claude Code CLI, and that process — a descendant, so inside this same sandbox
-# — has to rewrite ~/.claude-profiles/<name>/.credentials.json and its own state
-# under ~/.claude. So home stays writable and MemoryDenyWriteExecute is off,
-# because Claude Code is a JIT runtime and aborts at startup without W+X pages.
-# Set refresh.enabled = false in the config if you would rather have the stricter
-# sandbox and re-login by hand when a token ages out.
+# The daemon itself writes only its poll log, by default under
+# ~/.local/state/claude-usage-mqtt/polls. The credential refresh runs the
+# profile's own Claude Code CLI, and that process — a descendant, so inside this
+# same sandbox — has to rewrite ~/.claude-profiles/<name>/.credentials.json and
+# its own state under ~/.claude. So home stays writable and
+# MemoryDenyWriteExecute is off, because Claude Code is a JIT runtime and aborts
+# at startup without W+X pages. Set refresh.enabled = false in the config if you
+# would rather have the stricter sandbox and re-login by hand when a token ages
+# out; a read-only home then needs poll.log_dir pointed somewhere writable (or
+# poll.log = false), or every poll logs a warning.
 ProtectSystem=strict
 PrivateTmp=true
 NoNewPrivileges=true

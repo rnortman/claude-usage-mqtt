@@ -112,6 +112,10 @@ fn check(cfg: &Config, endpoint: &str) -> Result<()> {
     } else {
         println!("refresh:  disabled (expired profiles stay stale)");
     }
+    match cfg.poll.poll_log_dir() {
+        Some(dir) => println!("poll log: {} ({})", dir.display(), poll_log_dir_state(dir)),
+        None => println!("poll log: disabled"),
+    }
     match cfg.mqtt_password() {
         Ok(Some(_)) => println!("password: resolved"),
         Ok(None) => println!("password: none (anonymous)"),
@@ -136,4 +140,41 @@ fn check(cfg: &Config, endpoint: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// What `--check` says about the poll-log directory, without creating anything:
+/// it exists, the daemon can create it, or something in the way is not a
+/// directory and every append will fail.
+fn poll_log_dir_state(dir: &Path) -> String {
+    match dir.ancestors().find(|a| a.exists()) {
+        Some(a) if a == dir && a.is_dir() => "exists".to_string(),
+        Some(a) if !a.is_dir() => format!(
+            "CANNOT be created: {} is not a directory — every append will fail",
+            a.display()
+        ),
+        _ => "will be created".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::poll_log_dir_state;
+
+    #[test]
+    fn poll_log_dir_state_names_what_is_in_the_way() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(poll_log_dir_state(tmp.path()), "exists");
+        assert_eq!(
+            poll_log_dir_state(&tmp.path().join("a/b")),
+            "will be created"
+        );
+
+        let file = tmp.path().join("a-file");
+        std::fs::write(&file, b"x").unwrap();
+        for dir in [file.clone(), file.join("polls")] {
+            let state = poll_log_dir_state(&dir);
+            assert!(state.starts_with("CANNOT be created"), "{state}");
+            assert!(state.contains(&file.display().to_string()), "{state}");
+        }
+    }
 }
