@@ -57,7 +57,7 @@ async fn healthy_poll_publishes_the_whole_tree() {
     assert_eq!(
         col.last("t1/profile/live/window/five_hour/utilization")
             .as_deref(),
-        Some("42.50"),
+        Some("42.5"),
         "five_hour must publish as a bare scalar for dashboards"
     );
     // The model-scoped weekly cap must surface as its own window, not be folded
@@ -65,7 +65,7 @@ async fn healthy_poll_publishes_the_whole_tree() {
     assert_eq!(
         col.last("t1/profile/live/window/7-day_opus_4_8/utilization")
             .as_deref(),
-        Some("61.00")
+        Some("61.0")
     );
     assert!(
         col.last("t1/profile/live/window/five_hour/resets_at")
@@ -140,7 +140,7 @@ async fn a_late_subscriber_gets_retained_values_immediately() {
     assert_eq!(
         col.last("t3/profile/live/window/five_hour/utilization")
             .as_deref(),
-        Some("42.50"),
+        Some("42.5"),
         "late subscriber got nothing — values are not retained"
     );
     assert!(col.json("t3/profile/live/snapshot").is_some());
@@ -1644,6 +1644,80 @@ async fn cadence_ignores_the_hottest_weekly_window() {
     // (99 - 10) * 60 = 5340s, clamped to the 480s ceiling. If cadence still
     // followed the 97% weekly window this would be 120s.
     assert_eq!(snap["poll_interval_s"], 480);
+}
+
+/// The endpoint's precise figures, where it sends them, are what every topic
+/// and the poll log's windows carry; the poll log's body keeps both fields as
+/// sent.
+#[tokio::test]
+async fn precise_readings_reach_every_topic_and_the_poll_log() {
+    let broker = broker_or_skip!();
+    let mock = MockUsage::start().await;
+    mock.set_precise_utilization(45.9);
+    mock.set_precise_weekly_utilization(26.6);
+    let profs = Profiles::new();
+    let live = profs.add("live", 8);
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), broker.port, "t40", 60, &[("live", live)]);
+
+    let col = Collector::start(broker.port, "t40", "col-t40").await;
+    run_daemon_for(&cfg, &mock.endpoint(), 2.0).await.unwrap();
+
+    assert_eq!(
+        col.last("t40/profile/live/window/five_hour/utilization")
+            .as_deref(),
+        Some("45.9")
+    );
+    assert_eq!(
+        col.last("t40/profile/live/window/7-day_opus_4_8/utilization")
+            .as_deref(),
+        Some("26.6")
+    );
+
+    let snap = col.json("t40/profile/live/snapshot").expect("snapshot");
+    let util = |windows: &serde_json::Value, key: &str| {
+        windows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["key"] == key)
+            .unwrap_or_else(|| panic!("no window {key} in {windows}"))["utilization"]
+            .clone()
+    };
+    assert_eq!(util(&snap["windows"], "five_hour"), 45.9);
+    assert_eq!(util(&snap["windows"], "7-day_opus_4_8"), 26.6);
+
+    let lines = read_poll_log(&poll_log_dir(dir.path(), "t40"));
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    assert_eq!(util(&lines[0]["windows"], "five_hour"), 45.9);
+    let body: serde_json::Value = serde_json::from_str(lines[0]["body"].as_str().unwrap()).unwrap();
+    assert_eq!(body["five_hour"]["utilization"], 46.0);
+    assert_eq!(body["five_hour"]["utilization_precise"], 45.9);
+    assert_eq!(body["limits"][0]["percent"], 27.0);
+    assert_eq!(body["limits"][0]["percent_precise"], 26.6);
+}
+
+/// A 5-hour window the endpoint rounds up to 100 but whose precise figure is
+/// below it can still move, so it is polled at the floor rather than held
+/// until the reset.
+#[tokio::test]
+async fn a_window_just_below_100_is_polled_at_the_floor() {
+    let broker = broker_or_skip!();
+    let mock = MockUsage::start().await;
+    mock.set_precise_utilization(99.4); // `utilization` 100
+    mock.set_reset_in(5 * 3600);
+    let profs = Profiles::new();
+    let live = profs.add("live", 8);
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), broker.port, "t41", 60, &[("live", live)]);
+
+    let col = Collector::start(broker.port, "t41", "col-t41").await;
+    run_daemon_for(&cfg, &mock.endpoint(), 2.0).await.unwrap();
+
+    let snap = col.json("t41/profile/live/snapshot").expect("snapshot");
+    assert_eq!(snap["windows"][0]["utilization"], 99.4);
+    // The saturated rule would give the 480s ceiling here.
+    assert_eq!(snap["poll_interval_s"], 60);
 }
 
 /// Wait for a logged daemon's snapshot, then shut it down and join it.

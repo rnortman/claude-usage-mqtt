@@ -191,7 +191,7 @@ than waiting out the poll interval.
 
 <prefix>/profile/<name>/auth                        ok | stale | missing | rejected
 <prefix>/profile/<name>/snapshot                    full JSON reading (below)
-<prefix>/profile/<name>/window/<key>/utilization    e.g. "42.50"
+<prefix>/profile/<name>/window/<key>/utilization    e.g. "42.5"
 <prefix>/profile/<name>/window/<key>/resets_at      e.g. "2026-07-17T18:51:42Z"
 <prefix>/profile/<name>/reset/next                  {"next_reset_at":...,"source":"api"}
 <prefix>/profile/<name>/reset/ping                  reset event  (NOT retained)
@@ -208,6 +208,11 @@ topic, a later subscriber sees the topic simply gone.
 Window keys are `five_hour`, `seven_day`, and one per model- or surface-scoped
 cap, e.g. `7-day_opus_4_8`. The scoped ones come and go as Anthropic changes the
 limits, so subscribe with a wildcard rather than hardcoding the list.
+
+A `utilization` scalar is a bare decimal number at whatever precision the
+endpoint gave — the same text the snapshot writes for that window's number,
+always with a decimal point (`45.9`, `46.0`, `100.0`). Parse it as a number;
+do not match it as a string or expect a fixed number of decimals.
 
 ### Snapshot payload
 
@@ -227,6 +232,14 @@ limits, so subscribe with a wildcard rather than hardcoding the list.
   ]
 }
 ```
+
+Each window's `utilization` is a percentage. It is the endpoint's
+`utilization_precise` (for `five_hour` and `seven_day`) or `percent_precise`
+(for a scoped cap) when the response carries one for that window, and
+otherwise its whole-percent `utilization` / `percent`, which the endpoint
+rounds **up** — so on that fallback a window with up to 0.9% left reads 100.
+The precision is the endpoint's (one decimal place as of 2026-12), not a
+contract of the daemon: no rounding or clamping is applied.
 
 A retained message has no inherent age, so **judge freshness from the payload,
 not from the fact that you received it.** `updated_at` and `next_poll_at` are
@@ -384,7 +397,11 @@ Two limits decide when a profile is polled:
   At **100%** the reading cannot change before the window resets, so the next
   poll is due at the reset boundary instead (still clamped to `[60s, 480s]`,
   so a boundary hours away is polled at the ceiling like a cold profile). If
-  the boundary is unknown, the floor applies.
+  the boundary is unknown, the floor applies. The rule reads the precise
+  figure: a window at 99.x can still move and is polled at the floor; only a
+  reading of 100.0 waits for the reset. (When the endpoint sends no precise
+  figure, its rounded-up whole percent reads 100 from 99.1 on, and the window
+  waits for the reset from there.)
 * **Global spacing** — a floor between any two API calls across *all* profiles.
 
 The global one exists because Anthropic does not document the limit and we do not

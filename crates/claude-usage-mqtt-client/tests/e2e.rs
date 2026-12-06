@@ -285,12 +285,22 @@ async fn snapshot_decodes_the_retained_tree() {
         },
     )
     .await;
-    // Scalar topics carry bare values, not JSON.
+    // Scalar topics carry bare values, not JSON: fixed two-decimal text as
+    // older daemons publish it, and the shortest round-trip text as current
+    // ones do.
     pubc.publish(
         t.window_utilization("personal", "five_hour"),
         QoS::AtLeastOnce,
         true,
         "42.50",
+    )
+    .await
+    .unwrap();
+    pubc.publish(
+        t.window_utilization("personal", "seven_day"),
+        QoS::AtLeastOnce,
+        true,
+        "45.9",
     )
     .await
     .unwrap();
@@ -316,6 +326,7 @@ async fn snapshot_decodes_the_retained_tree() {
     let mut saw_auth = false;
     let mut saw_snapshot = false;
     let mut saw_util = false;
+    let mut saw_precise_util = false;
     let mut saw_resets = false;
     for ev in &events {
         match ev {
@@ -338,6 +349,10 @@ async fn snapshot_decodes_the_retained_tree() {
                 assert!((value - 42.5).abs() < 1e-9);
                 saw_util = true;
             }
+            Event::WindowUtilization { key, value, .. } if key == "seven_day" => {
+                assert!((value - 45.9).abs() < 1e-9);
+                saw_precise_util = true;
+            }
             Event::WindowResetsAt { at, .. } => {
                 assert_eq!(*at, Timestamp::from_second(9000).unwrap());
                 saw_resets = true;
@@ -350,6 +365,7 @@ async fn snapshot_decodes_the_retained_tree() {
     assert!(saw_auth, "auth");
     assert!(saw_snapshot, "snapshot");
     assert!(saw_util, "window utilization");
+    assert!(saw_precise_util, "window utilization at full precision");
     assert!(saw_resets, "window resets_at");
 }
 

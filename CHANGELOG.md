@@ -4,6 +4,26 @@ All notable changes to claude-usage-mqtt are documented in this file.
 
 ## Unreleased
 
+- **Precise utilization readings.** The usage endpoint now sends each window's
+  utilization twice: a whole percent rounded **up** (`utilization`,
+  `percent`), and the same reading to one decimal place
+  (`utilization_precise`, `percent_precise`). The daemon publishes the precise
+  figure wherever the response carries one — in the snapshot, on the scalar
+  topics, in the retained bookkeeping and in the poll log's `windows` — and
+  falls back to the whole percent, window by window, where it does not. A
+  window at 45.9% now reads `45.9`, not `46`; one at 99.4% reads `99.4`, not
+  `100`.
+- **Scalar topic text changed.** `window/<key>/utilization` publishes the same
+  text the snapshot writes for the number — the shortest decimal that
+  round-trips, always with a decimal point — instead of fixed two-decimal
+  text: `42.50` is now `42.5`, `46.00` is now `46.0`. A subscriber that parses
+  the payload as a number (as `claude-usage-mqtt-client` does) is unaffected;
+  one that string-matches it or expects two decimals is not.
+- **Cadence between 99.1% and 99.9%.** The "at 100% wait for the reset" rule
+  now reads the precise figure, so a 5-hour window at 99.x — which the
+  endpoint's whole percent calls 100 — is polled at the 60s floor rather than
+  held at up to the 480s ceiling until the reset, for as long as it sits
+  there. Still subject to the global spacing and its 429 backoff.
 - **The poll log.** After every usage-endpoint call the daemon appends one JSON
   line to `<log_dir>/YYYY-MM-DD.jsonl` (UTC date): the profile, the local time
   just before the request and just after the response, the outcome, the HTTP

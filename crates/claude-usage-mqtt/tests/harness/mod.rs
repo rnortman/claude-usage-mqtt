@@ -209,6 +209,12 @@ pub struct MockState {
     pub utilization: f64,
     /// Utilization of the scoped weekly (Opus) window.
     pub weekly_utilization: f64,
+    /// When set, the 5-hour block carries `utilization_precise` with this value
+    /// and `utilization` as its ceiling, as the live endpoint does; when unset,
+    /// it carries `utilization` alone.
+    pub precise_utilization: Option<f64>,
+    /// The same for the scoped weekly window's `percent_precise` / `percent`.
+    pub precise_weekly_utilization: Option<f64>,
     /// `resets_at` for the 5-hour window, as an offset from now.
     pub reset_in_s: i64,
     /// The body of the most recent response, exactly as sent.
@@ -221,6 +227,8 @@ impl Default for MockState {
             mode: Mode::Normal,
             utilization: 42.5,
             weekly_utilization: 61.0,
+            precise_utilization: None,
+            precise_weekly_utilization: None,
             reset_in_s: 5 * 3600,
             last_body: None,
         }
@@ -249,24 +257,40 @@ impl Respond for UsageResponder {
                 let now = jiff::Timestamp::now().as_second();
                 let five = iso(now + st.reset_in_s);
                 let weekly = iso(now + 3 * 86400);
+                let (five_util, five_precise) =
+                    whole_and_precise(st.utilization, st.precise_utilization, "utilization");
+                let (weekly_util, weekly_precise) = whole_and_precise(
+                    st.weekly_utilization,
+                    st.precise_weekly_utilization,
+                    "percent",
+                );
                 let body = format!(
                     r#"{{
-                      "five_hour": {{"utilization": {}, "resets_at": "{five}"}},
+                      "five_hour": {{"utilization": {five_util}{five_precise}, "resets_at": "{five}"}},
                       "seven_day": {{"utilization": 8.0, "resets_at": "{weekly}"}},
                       "limits": [
-                        {{"group":"weekly","percent":{weekly_util},"resets_at":"{weekly}",
+                        {{"group":"weekly","percent":{weekly_util}{weekly_precise},"resets_at":"{weekly}",
                          "scope":{{"model":{{"display_name":"Opus 4.8"}}}}}},
                         {{"group":"weekly","percent":3.0,"resets_at":"{weekly}","scope":null}}
                       ]
                     }}"#,
-                    st.utilization,
-                    weekly_util = st.weekly_utilization,
                 );
                 (200, body, "application/json")
             }
         };
         self.0.lock().unwrap().last_body = Some(body.clone());
         ResponseTemplate::new(status).set_body_raw(body, content_type)
+    }
+}
+
+/// The old field's value and the precise field's JSON fragment for one window:
+/// with a precise value, the old field is its ceiling and the fragment is
+/// `, "<field>_precise": <value>`; without one, the old field is `whole` and
+/// the fragment is empty.
+fn whole_and_precise(whole: f64, precise: Option<f64>, field: &str) -> (f64, String) {
+    match precise {
+        Some(p) => (p.ceil(), format!(r#", "{field}_precise": {p}"#)),
+        None => (whole, String::new()),
     }
 }
 
@@ -322,6 +346,18 @@ impl MockUsage {
 
     pub fn set_weekly_utilization(&self, u: f64) {
         self.state.lock().unwrap().weekly_utilization = u;
+    }
+
+    /// Send the 5-hour reading in the live shape: `utilization_precise` = `u`,
+    /// `utilization` its ceiling.
+    pub fn set_precise_utilization(&self, u: f64) {
+        self.state.lock().unwrap().precise_utilization = Some(u);
+    }
+
+    /// Send the scoped weekly reading in the live shape: `percent_precise` =
+    /// `u`, `percent` its ceiling.
+    pub fn set_precise_weekly_utilization(&self, u: f64) {
+        self.state.lock().unwrap().precise_weekly_utilization = Some(u);
     }
 
     /// The body of the most recent response, exactly as sent.

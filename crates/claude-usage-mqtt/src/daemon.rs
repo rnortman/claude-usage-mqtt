@@ -1278,12 +1278,14 @@ impl Daemon {
     async fn publish_window_scalars(&self, idx: usize, windows: &[Window]) -> Result<()> {
         let name = &self.profiles[idx].cfg.name;
         // Scalar topics alongside the JSON snapshot: dashboards and rule engines
-        // want a bare number on a topic, not a JSON path expression.
+        // want a bare number on a topic, not a JSON path expression. The text is
+        // what the snapshot writes for the same number, so the two agree to the
+        // last digit.
         for w in windows {
             self.mqtt
                 .publish_retained(
                     &self.topics.window_utilization(name, &w.key),
-                    format!("{:.2}", w.utilization).into_bytes(),
+                    serde_json::to_string(&w.utilization)?.into_bytes(),
                 )
                 .await?;
             if let Some(r) = w.resets_at {

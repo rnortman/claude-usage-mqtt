@@ -110,8 +110,12 @@ struct ApiError {
 
 #[derive(Debug, Deserialize)]
 struct WindowBlock {
+    /// Whole percent, rounded up by the endpoint.
     #[serde(default)]
     utilization: Option<f64>,
+    /// The same reading to the endpoint's full precision, where it sends one.
+    #[serde(default)]
+    utilization_precise: Option<f64>,
     #[serde(default)]
     resets_at: Option<String>,
 }
@@ -123,8 +127,12 @@ struct LimitBlock {
     group: Option<String>,
     #[serde(default)]
     kind: Option<String>,
+    /// Whole percent, rounded up by the endpoint.
     #[serde(default)]
     percent: Option<f64>,
+    /// The same reading to the endpoint's full precision, where it sends one.
+    #[serde(default)]
+    percent_precise: Option<f64>,
     #[serde(default)]
     resets_at: Option<String>,
     /// Null for the account-wide limits already covered by the top-level
@@ -282,11 +290,14 @@ fn parse_ts(s: &Option<String>) -> Option<Timestamp> {
     raw.parse::<Timestamp>().ok()
 }
 
+/// Flatten a response into windows. Each window's utilization is the
+/// endpoint's precise figure where that block carries one, else its
+/// whole-percent figure; a block with neither is dropped.
 fn normalize(r: &UsageResponse) -> Vec<Window> {
     let mut out = Vec::new();
 
     if let Some(b) = &r.five_hour
-        && let Some(u) = b.utilization
+        && let Some(u) = b.utilization_precise.or(b.utilization)
     {
         out.push(Window {
             key: FIVE_HOUR.to_string(),
@@ -296,7 +307,7 @@ fn normalize(r: &UsageResponse) -> Vec<Window> {
         });
     }
     if let Some(b) = &r.seven_day
-        && let Some(u) = b.utilization
+        && let Some(u) = b.utilization_precise.or(b.utilization)
     {
         out.push(Window {
             key: SEVEN_DAY.to_string(),
@@ -310,7 +321,9 @@ fn normalize(r: &UsageResponse) -> Vec<Window> {
         // Unscoped limits duplicate the top-level blocks; skip them so a
         // dashboard does not show the same window twice.
         let Some(scope) = &lim.scope else { continue };
-        let Some(percent) = lim.percent else { continue };
+        let Some(percent) = lim.percent_precise.or(lim.percent) else {
+            continue;
+        };
 
         let group = lim.group.as_deref().unwrap_or("");
         let group_label = match group {
@@ -442,6 +455,85 @@ mod tests {
         );
         assert_eq!(w.len(), 2);
         assert_eq!(w[1].key, "monthly_code");
+    }
+
+    #[test]
+    fn prefers_the_precise_figures_in_the_live_shape() {
+        let w = parse(
+            r#"{
+              "five_hour": {"utilization": 46.0, "utilization_precise": 45.9,
+                            "resets_at": "2026-12-05T20:00:00Z"},
+              "seven_day": {"utilization": 13.0, "utilization_precise": 12.1,
+                            "resets_at": "2026-12-09T00:00:00Z"},
+              "limits": [
+                {"group":"weekly","kind":"weekly_scoped","percent":27,
+                 "percent_precise":26.6,"resets_at":"2026-12-09T00:00:00Z",
+                 "scope":{"model":{"display_name":"Opus 4.8"}}}
+              ]
+            }"#,
+        );
+        assert_eq!(w.len(), 3, "got {w:#?}");
+        assert_eq!(w[0].key, FIVE_HOUR);
+        assert_eq!(w[0].utilization, 45.9);
+        assert_eq!(w[1].key, SEVEN_DAY);
+        assert_eq!(w[1].utilization, 12.1);
+        let opus = w.iter().find(|x| x.key == "7-day_opus_4_8").unwrap();
+        assert_eq!(opus.utilization, 26.6);
+    }
+
+    #[test]
+    fn a_null_precise_figure_falls_back_to_the_whole_percent() {
+        let w = parse(
+            r#"{
+              "five_hour": {"utilization": 46.0, "utilization_precise": null},
+              "limits": [
+                {"group":"weekly","percent":27,"percent_precise":null,
+                 "scope":{"model":{"display_name":"Opus"}}}
+              ]
+            }"#,
+        );
+        assert_eq!(w.len(), 2, "got {w:#?}");
+        assert_eq!(w[0].utilization, 46.0);
+        assert_eq!(w[1].utilization, 27.0);
+    }
+
+    #[test]
+    fn a_precise_figure_alone_keeps_the_window() {
+        let w = parse(
+            r#"{
+              "five_hour": {"utilization": null, "utilization_precise": 45.9},
+              "limits": [
+                {"group":"weekly","percent_precise":26.6,
+                 "scope":{"model":{"display_name":"Opus"}}}
+              ]
+            }"#,
+        );
+        assert_eq!(w.len(), 2, "got {w:#?}");
+        assert_eq!(w[0].key, FIVE_HOUR);
+        assert_eq!(w[0].utilization, 45.9);
+        assert_eq!(w[1].utilization, 26.6);
+    }
+
+    #[test]
+    fn the_choice_of_figure_is_per_window() {
+        let w = parse(
+            r#"{
+              "five_hour": {"utilization": 46.0, "utilization_precise": 45.9},
+              "seven_day": {"utilization": 13.0}
+            }"#,
+        );
+        assert_eq!(w.len(), 2, "got {w:#?}");
+        assert_eq!(w[0].utilization, 45.9);
+        assert_eq!(w[1].utilization, 13.0);
+    }
+
+    #[test]
+    fn a_window_the_endpoint_rounds_to_100_is_reported_below_it() {
+        let s = UsageSnapshot {
+            windows: parse(r#"{"five_hour":{"utilization":100.0,"utilization_precise":99.4}}"#),
+        };
+        assert_eq!(s.windows[0].utilization, 99.4);
+        assert_eq!(s.five_hour_utilization(), 99.4);
     }
 
     #[test]
