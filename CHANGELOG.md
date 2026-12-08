@@ -4,6 +4,8 @@ All notable changes to claude-usage-mqtt are documented in this file.
 
 ## Unreleased
 
+## 0.5.0 — 2026-12-07
+
 - **Precise utilization readings.** The usage endpoint now sends each window's
   utilization twice: a whole percent rounded **up** (`utilization`,
   `percent`), and the same reading to one decimal place
