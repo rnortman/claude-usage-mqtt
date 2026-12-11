@@ -4,6 +4,41 @@ All notable changes to claude-usage-mqtt are documented in this file.
 
 ## Unreleased
 
+- **Reading the retained tree no longer waits out a quiet period.**
+  `claude-usage snapshot` and `get` used to wait until the broker had been
+  silent for the quiet period (`quiesce`, 1.5 s by default) after the first
+  message. They now finish when the daemon's retained `daemon/status`
+  arrives, one broker round trip after connecting. This works because the
+  client subscribes to that topic last, and the broker delivers a client's
+  retained messages in the order it handled its subscriptions. The quiet
+  period still applies when no daemon has ever run under the prefix. The
+  library call behind both commands, `UsageClient::fetch_retained`, changed
+  the same way. The README's "Reading the retained tree: an ordering barrier"
+  describes the technique for other readers.
+- **Breaking for library users: `AgentClient` is now `TreeClient`.**
+  `AgentClient`, `AgentClientConfig` and `AgentError` in the client crate's
+  `agents` module are now `TreeClient`, `TreeClientConfig` and `TreeError` in
+  a module named `tree`. The new client keeps one connection open and caches
+  the latest message on every topic its configured `filters` subscribe to,
+  covering both the usage readings and every host's account-spend records.
+  `usage()` and `accounts()` answer from that cache without going back to the
+  broker. `usage()` returns the current state only, never a reset ping.
+  `fetch_accounts` is gone, along with the old advice to publish your own
+  level before reading. `ready()` resolves once the cache holds the broker's
+  whole retained view: either a topic in `ready_topics` has arrived, or (with
+  `sync` set) the client's own marker has come back. It never waits out a
+  quiet period. Publishing (`put_session`, `end_session`, `put_account`,
+  `flush`) works as before.
+- **Breaking for library users:** `Topics::usage_filters()` now returns
+  three filters, to be subscribed in this order: `profile/#`,
+  `daemon/throttle`, `daemon/status`. It used to return `daemon/#` and
+  `profile/#`. The daemon's internal `daemon/sync` topic is no longer
+  covered.
+- **Additive on the wire:** a new non-retained topic,
+  `<prefix>/agents/<publisher>/<host>/sync`. A `TreeClient` with `sync` set
+  publishes a marker there and waits for it to come back. Other readers
+  should ignore it. No existing topic or payload changed.
+
 ## 0.5.0 — 2026-12-07
 
 - **Precise utilization readings.** The usage endpoint now sends each window's

@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use claude_usage_mqtt_client::{
-    AgentClient, AgentClientConfig, AgentError, ClientConfig, ClientError, Event, UsageClient,
+    ClientConfig, ClientError, Event, TreeClient, TreeClientConfig, TreeError, UsageClient,
 };
 use claude_usage_mqtt_core::{
     AccountKind, AccountSpend, AgentTopics, AuthState, KEEP_ALIVE_RANGE_S, NextResetPayload,
@@ -242,15 +242,12 @@ async fn json_retain<T: serde::Serialize>(c: &AsyncClient, topic: &str, v: &T) {
 async fn snapshot_decodes_the_retained_tree() {
     let broker = broker_or_skip!();
     let t = Topics::new("claude/usage");
-    let pubc = publisher(broker.port).await;
+    let mut seed = Seeder::new(broker.port).await;
 
     // Seed the tree the way the daemon does.
-    pubc.publish(t.daemon_status(), QoS::AtLeastOnce, true, "online")
-        .await
-        .unwrap();
-    json_retain(
-        &pubc,
-        &t.daemon_throttle(),
+    seed.put(t.daemon_status(), true, "online").await;
+    seed.retain_json(
+        t.daemon_throttle(),
         &ThrottlePayload {
             spacing_s: 120,
             consecutive_ok: 3,
@@ -260,12 +257,9 @@ async fn snapshot_decodes_the_retained_tree() {
         },
     )
     .await;
-    pubc.publish(t.auth("personal"), QoS::AtLeastOnce, true, "rejected")
-        .await
-        .unwrap();
-    json_retain(
-        &pubc,
-        &t.snapshot("personal"),
+    seed.put(t.auth("personal"), true, "rejected").await;
+    seed.retain_json(
+        t.snapshot("personal"),
         &Snapshot {
             profile: "personal".into(),
             auth: AuthState::Ok,
@@ -288,30 +282,20 @@ async fn snapshot_decodes_the_retained_tree() {
     // Scalar topics carry bare values, not JSON: fixed two-decimal text as
     // older daemons publish it, and the shortest round-trip text as current
     // ones do.
-    pubc.publish(
-        t.window_utilization("personal", "five_hour"),
-        QoS::AtLeastOnce,
-        true,
-        "42.50",
-    )
-    .await
-    .unwrap();
-    pubc.publish(
-        t.window_utilization("personal", "seven_day"),
-        QoS::AtLeastOnce,
-        true,
-        "45.9",
-    )
-    .await
-    .unwrap();
-    pubc.publish(
+    seed.put(t.window_utilization("personal", "five_hour"), true, "42.50")
+        .await;
+    seed.put(t.window_utilization("personal", "seven_day"), true, "45.9")
+        .await;
+    seed.put(
         t.window_resets_at("personal", "five_hour"),
-        QoS::AtLeastOnce,
         true,
         Timestamp::from_second(9000).unwrap().to_string(),
     )
-    .await
-    .unwrap();
+    .await;
+
+    // Everything is on the broker before the read, as a running daemon's
+    // retained tree is.
+    seed.settled().await;
 
     let mut client = UsageClient::connect(client_config(broker.port))
         .await
@@ -960,16 +944,152 @@ async fn cli_snapshot_filters_by_profile() {
 
 const PREFIX: &str = "claude/usage";
 
-fn agent_config(port: u16, publisher: &str, host: &str, ttl_s: u32) -> AgentClientConfig {
-    let mut c = AgentClientConfig::new(client_config(port), publisher, host);
+fn agent_config(port: u16, publisher: &str, host: &str, ttl_s: u32) -> TreeClientConfig {
+    let mut c = TreeClientConfig::new(client_config(port), publisher, host);
     c.session_ttl_s = ttl_s;
     c
 }
 
-async fn agent(port: u16, publisher: &str, host: &str, ttl_s: u32) -> AgentClient {
-    AgentClient::connect(agent_config(port, publisher, host, ttl_s))
+async fn agent(port: u16, publisher: &str, host: &str, ttl_s: u32) -> TreeClient {
+    TreeClient::connect(agent_config(port, publisher, host, ttl_s))
         .await
         .expect("agent client connects")
+}
+
+/// A client that caches the account records and the usage tree, ready on the
+/// daemon's status and, with `sync`, on its own marker.
+fn reader_config(port: u16, publisher: &str, host: &str, sync: bool) -> TreeClientConfig {
+    let u = Topics::new(PREFIX);
+    let mut c = TreeClientConfig::new(client_config(port), publisher, host);
+    c.filters = vec![AgentTopics::new(PREFIX).accounts_filter()];
+    c.filters.extend(u.usage_filters());
+    c.ready_topics = vec![u.daemon_status()];
+    c.sync = sync;
+    c
+}
+
+/// Publishes raw messages as any publisher and host, and waits for the
+/// broker to acknowledge them.
+struct Seeder {
+    client: AsyncClient,
+    acks: tokio::sync::mpsc::UnboundedReceiver<()>,
+    task: tokio::task::JoinHandle<()>,
+    sent: usize,
+}
+
+impl Drop for Seeder {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Seeder {
+    async fn new(port: u16) -> Self {
+        let opts = MqttOptions::new(format!("test-seed-{}", free_port()), "127.0.0.1", port);
+        let (client, mut eventloop) = AsyncClient::new(opts, 512);
+        let (tx, acks) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            while let Ok(ev) = eventloop.poll().await {
+                if let MqttEvent::Incoming(Incoming::PubAck(_)) = ev
+                    && tx.send(()).is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Self {
+            client,
+            acks,
+            task,
+            sent: 0,
+        }
+    }
+
+    async fn put(&mut self, topic: impl Into<String>, retain: bool, payload: impl Into<Vec<u8>>) {
+        self.client
+            .publish(topic.into(), QoS::AtLeastOnce, retain, payload.into())
+            .await
+            .unwrap();
+        self.sent += 1;
+    }
+
+    async fn retain_json<T: serde::Serialize>(&mut self, topic: impl Into<String>, v: &T) {
+        self.put(topic, true, serde_json::to_vec(v).unwrap()).await;
+    }
+
+    /// Wait until the broker has acknowledged every publish so far.
+    async fn settled(&mut self) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while self.sent > 0 {
+            tokio::time::timeout_at(deadline, self.acks.recv())
+                .await
+                .expect("the broker acknowledges every seeded publish within 5 s")
+                .expect("seeder task alive");
+            self.sent -= 1;
+        }
+    }
+}
+
+fn snap(profile: &str) -> Snapshot {
+    Snapshot {
+        profile: profile.into(),
+        auth: AuthState::Ok,
+        updated_at: Timestamp::from_second(1000).unwrap(),
+        next_poll_at: Timestamp::from_second(1480).unwrap(),
+        poll_interval_s: 480,
+        stale_reason: None,
+        subscription_type: Some("max".into()),
+        access_token_expires_at: None,
+        refresh_token_expires_at: None,
+        windows: vec![Window {
+            key: "five_hour".into(),
+            label: "5-hour".into(),
+            utilization: 42.5,
+            resets_at: Some(Timestamp::from_second(9000).unwrap()),
+        }],
+    }
+}
+
+/// More than mosquitto's default in-flight window of 20, so the records
+/// queue on the broker ahead of the barrier.
+const RECORDS: usize = 50;
+
+/// `RECORDS` account records retained across five publishers and ten hosts.
+async fn seed_records(seed: &mut Seeder) -> Vec<AccountSpend> {
+    let t = AgentTopics::new(PREFIX);
+    let mut out = Vec::new();
+    for i in 0..RECORDS {
+        let (p, h) = (format!("pub{}", i % 5), format!("host{}", i / 5));
+        let s = spend("team", &p, &h, i as f64);
+        seed.retain_json(t.account(&p, &h, "team"), &s).await;
+        out.push(s);
+    }
+    out
+}
+
+fn sorted(mut v: Vec<AccountSpend>) -> Vec<AccountSpend> {
+    v.sort_by(|x, y| (&x.publisher, &x.host).cmp(&(&y.publisher, &y.host)));
+    v
+}
+
+/// Time from now until `c` is ready, failing past 5 s.
+async fn time_to_ready(c: &TreeClient) -> Duration {
+    let start = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(5), c.ready())
+        .await
+        .expect("the view completes within 5 s");
+    start.elapsed()
+}
+
+/// Polls `cond` every 20 ms, 100 times at most.
+async fn eventually(mut cond: impl FnMut() -> bool) -> bool {
+    for _ in 0..100 {
+        if cond() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    cond()
 }
 
 fn session(id: &str, publisher: &str, host: &str) -> SessionRecord {
@@ -1165,7 +1285,7 @@ async fn agent_end_session_publishes_ended_and_withdraws() {
 async fn agent_accounts_are_retained_and_fetched_across_publishers_and_hosts() {
     let broker = broker_or_skip!();
     let t = AgentTopics::new(PREFIX);
-    let mut a = agent(broker.port, "ccc", "atlas", 90).await;
+    let a = agent(broker.port, "ccc", "atlas", 90).await;
     let b = agent(broker.port, "ccc", "zeus", 90).await;
     let c = agent(broker.port, "brenn", "atlas", 90).await;
     let sa = spend("team", "ccc", "atlas", 1.0);
@@ -1192,10 +1312,13 @@ async fn agent_accounts_are_retained_and_fetched_across_publishers_and_hosts() {
     assert_eq!(one.len(), 1);
     assert_eq!(expiry_of(&one[0]), None, "an account level never expires");
 
-    let mut got = a
-        .fetch_accounts(Duration::from_millis(300), Duration::from_secs(5))
+    let reader = TreeClient::connect(reader_config(broker.port, "ccc", "atlas", true))
         .await
         .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), reader.ready())
+        .await
+        .expect("the reader's marker completes its view");
+    let mut got = reader.accounts();
     got.sort_by(|x, y| (&x.publisher, &x.host).cmp(&(&y.publisher, &y.host)));
     assert_eq!(got, vec![sc, sa, sb]);
 }
@@ -1204,9 +1327,9 @@ async fn agent_accounts_are_retained_and_fetched_across_publishers_and_hosts() {
 async fn agent_refuses_foreign_and_unsafe_records_and_publishes_nothing() {
     let broker = broker_or_skip!();
     let a = agent(broker.port, "ccc", "atlas", 90).await;
-    let invalid = |r: Result<(), AgentError>| {
+    let invalid = |r: Result<(), TreeError>| {
         assert!(
-            matches!(r, Err(AgentError::Client(ClientError::InvalidConfig(_)))),
+            matches!(r, Err(TreeError::Client(ClientError::InvalidConfig(_)))),
             "{r:?}"
         )
     };
@@ -1238,7 +1361,7 @@ async fn agent_flush_reports_a_publish_the_acl_refused() {
         .await
         .unwrap();
     match bad.flush(FLUSH).await {
-        Err(AgentError::Refused { reason }) => {
+        Err(TreeError::Refused { reason }) => {
             assert!(reason.contains("NotAuthorized"), "{reason}")
         }
         other => panic!("expected Refused, got {other:?}"),
@@ -1252,62 +1375,19 @@ async fn agent_flush_reports_a_publish_the_acl_refused() {
         1
     );
     bad.flush(FLUSH).await.unwrap();
-}
 
-#[tokio::test]
-async fn agent_fetch_of_an_otherwise_empty_subtree_ends_on_quiesce() {
-    let broker = broker_or_skip!();
-    let mut a = agent(broker.port, "ccc", "atlas", 90).await;
-    let own = spend("team", "ccc", "atlas", 0.0);
-    a.put_account(own.clone()).await.unwrap();
-    a.flush(FLUSH).await.unwrap();
-
-    let start = std::time::Instant::now();
-    let got = a
-        .fetch_accounts(Duration::from_millis(200), Duration::from_secs(5))
+    // A reader whose marker the ACL refuses: `flush` reports it, and the view
+    // never completes on the marker.
+    let marked = TreeClient::connect(reader_config(broker.port, "bad", "atlas", true))
         .await
         .unwrap();
-    assert!(
-        start.elapsed() < Duration::from_secs(2),
-        "the read ran towards its timeout: {:?}",
-        start.elapsed()
-    );
-    assert_eq!(got, vec![own]);
-}
-
-#[tokio::test]
-async fn agent_fetch_cut_by_a_lost_connection_fails() {
-    let mut broker = broker_or_skip!();
-    let mut a = agent(broker.port, "ccc", "atlas", 90).await;
-    let own = spend("team", "ccc", "atlas", 0.0);
-    a.put_account(own.clone()).await.unwrap();
-    a.flush(FLUSH).await.unwrap();
-
-    let start = std::time::Instant::now();
-    // The long quiesce keeps the read open after its one record arrives.
-    let fetch = a.fetch_accounts(Duration::from_secs(4), Duration::from_secs(8));
-    let cut = async {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        broker.restart().expect("broker restarts on its port");
-    };
-    let (got, ()) = tokio::join!(fetch, cut);
-    assert!(
-        matches!(got, Err(AgentError::Client(ClientError::Connect(_)))),
-        "{got:?}"
-    );
-    assert!(
-        start.elapsed() < Duration::from_secs(3),
-        "the cut read waited for its quiesce: {:?}",
-        start.elapsed()
-    );
-
-    a.put_account(own.clone()).await.unwrap();
-    a.flush(FLUSH).await.unwrap();
-    let got = a
-        .fetch_accounts(Duration::from_millis(200), Duration::from_secs(5))
-        .await
-        .unwrap();
-    assert_eq!(got, vec![own]);
+    match marked.flush(FLUSH).await {
+        Err(TreeError::Refused { reason }) => {
+            assert!(reason.contains("NotAuthorized"), "{reason}")
+        }
+        other => panic!("expected the marker Refused, got {other:?}"),
+    }
+    assert!(!marked.is_ready());
 }
 
 #[tokio::test]
@@ -1353,7 +1433,7 @@ async fn agent_flush_reports_publishes_a_reconnect_lost_once() {
 
     let start = std::time::Instant::now();
     match a.flush(FLUSH).await {
-        Err(AgentError::Lost { count }) => assert_eq!(count, 1),
+        Err(TreeError::Lost { count }) => assert_eq!(count, 1),
         other => panic!("expected Lost, got {other:?}"),
     }
     assert!(
@@ -1417,4 +1497,244 @@ async fn usage_client_receives_nothing_from_the_agent_tree() {
     );
     assert_eq!(events.len(), 1, "{events:?}");
     assert!(matches!(&events[0], Event::DaemonStatus(s) if s == "online"));
+}
+
+// ---- The tree client's cache and first view --------------------------------
+
+/// The flakiness guard on a view that completes in one broker round trip.
+const ROUND_TRIP: Duration = Duration::from_millis(250);
+
+#[tokio::test]
+async fn tree_client_is_ready_on_the_daemon_status_with_every_earlier_record() {
+    let broker = broker_or_skip!();
+    let u = Topics::new(PREFIX);
+    let mut seed = Seeder::new(broker.port).await;
+    let records = seed_records(&mut seed).await;
+    for p in ["a", "b", "c"] {
+        seed.retain_json(u.snapshot(p), &snap(p)).await;
+    }
+    seed.put(u.daemon_status(), true, "online").await;
+    seed.settled().await;
+
+    let c = TreeClient::connect(reader_config(broker.port, "ccc", "atlas", false))
+        .await
+        .unwrap();
+    let took = time_to_ready(&c).await;
+    assert!(took < ROUND_TRIP, "ready after {took:?}");
+    assert_eq!(sorted(c.accounts()), sorted(records));
+    let snapshots: BTreeSet<String> = c
+        .usage()
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::Snapshot(s) => Some(s.profile),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(snapshots, ["a", "b", "c"].map(String::from).into());
+}
+
+#[tokio::test]
+async fn tree_client_is_ready_on_its_own_marker_without_a_daemon() {
+    let broker = broker_or_skip!();
+    let mut seed = Seeder::new(broker.port).await;
+    let records = seed_records(&mut seed).await;
+    seed.settled().await;
+
+    let c = TreeClient::connect(reader_config(broker.port, "ccc", "atlas", true))
+        .await
+        .unwrap();
+    let took = time_to_ready(&c).await;
+    assert!(took < ROUND_TRIP, "ready after {took:?}");
+    assert_eq!(sorted(c.accounts()), sorted(records));
+    // The marker is not retained.
+    c.flush(FLUSH).await.unwrap();
+    assert!(
+        retained(broker.port, &AgentTopics::new(PREFIX).sync("ccc", "atlas"))
+            .await
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn tree_client_is_ready_while_records_keep_arriving() {
+    // With the daemon's status retained and no marker, then with the marker
+    // and no status: the barrier completes the view, not a quiet period.
+    for (status, sync) in [(true, false), (false, true)] {
+        let broker = broker_or_skip!();
+        let mut seed = Seeder::new(broker.port).await;
+        seed_records(&mut seed).await;
+        if status {
+            seed.put(Topics::new(PREFIX).daemon_status(), true, "online")
+                .await;
+        }
+        seed.settled().await;
+
+        let t = AgentTopics::new(PREFIX);
+        let updates = seed.client.clone();
+        let updater = tokio::spawn(async move {
+            for i in 0..100 {
+                let s = spend("team", "busy", "h", f64::from(i));
+                let _ = updates
+                    .publish(
+                        t.account("busy", "h", "team"),
+                        QoS::AtLeastOnce,
+                        true,
+                        serde_json::to_vec(&s).unwrap(),
+                    )
+                    .await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let c = TreeClient::connect(reader_config(broker.port, "ccc", "atlas", sync))
+            .await
+            .unwrap();
+        let took = time_to_ready(&c).await;
+        let still_arriving = !updater.is_finished();
+        updater.abort();
+        assert!(took < ROUND_TRIP, "status={status} sync={sync}: {took:?}");
+        assert!(
+            still_arriving,
+            "the updates stopped before the view completed"
+        );
+        assert!(c.accounts().len() > RECORDS);
+    }
+}
+
+#[tokio::test]
+async fn tree_client_without_either_signal_is_not_ready() {
+    let broker = broker_or_skip!();
+    let mut seed = Seeder::new(broker.port).await;
+    let records = seed_records(&mut seed).await;
+    seed.settled().await;
+
+    let c = TreeClient::connect(reader_config(broker.port, "ccc", "atlas", false))
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), c.ready())
+            .await
+            .is_err(),
+        "ready with neither the status nor a marker"
+    );
+    assert!(!c.is_ready());
+    assert_eq!(sorted(c.accounts()), sorted(records));
+}
+
+#[tokio::test]
+async fn the_cache_follows_live_publishes_and_withdrawals() {
+    let broker = broker_or_skip!();
+    let t = AgentTopics::new(PREFIX);
+    let mut seed = Seeder::new(broker.port).await;
+    let old = spend("team", "ccc", "zeus", 1.0);
+    seed.retain_json(t.account("ccc", "zeus", "team"), &old)
+        .await;
+    seed.put(Topics::new(PREFIX).daemon_status(), true, "online")
+        .await;
+    seed.settled().await;
+
+    let c = TreeClient::connect(reader_config(broker.port, "ccc", "atlas", false))
+        .await
+        .unwrap();
+    time_to_ready(&c).await;
+    assert_eq!(c.accounts(), vec![old]);
+
+    let added = spend("team", "brenn", "atlas", 2.0);
+    seed.retain_json(t.account("brenn", "atlas", "team"), &added)
+        .await;
+    assert!(eventually(|| c.accounts().len() == 2).await, "new record");
+
+    let updated = spend("team", "ccc", "zeus", 3.0);
+    seed.retain_json(t.account("ccc", "zeus", "team"), &updated)
+        .await;
+    assert!(
+        eventually(|| c.accounts().contains(&updated)).await,
+        "updated record"
+    );
+
+    seed.put(t.account("brenn", "atlas", "team"), true, Vec::new())
+        .await;
+    assert!(
+        eventually(|| c.accounts() == vec![updated.clone()]).await,
+        "withdrawal: {:?}",
+        c.accounts()
+    );
+}
+
+#[tokio::test]
+async fn tree_client_resubscribes_after_a_broker_restart_and_keeps_its_cache() {
+    let mut broker = broker_or_skip!();
+    let t = AgentTopics::new(PREFIX);
+    let mut seed = Seeder::new(broker.port).await;
+    let old = spend("team", "ccc", "zeus", 1.0);
+    seed.retain_json(t.account("ccc", "zeus", "team"), &old)
+        .await;
+    seed.settled().await;
+    drop(seed);
+
+    let c = TreeClient::connect(reader_config(broker.port, "ccc", "atlas", true))
+        .await
+        .unwrap();
+    time_to_ready(&c).await;
+    assert_eq!(c.accounts(), vec![old.clone()]);
+
+    // The restarted broker has no retained messages: the cache keeps what it
+    // read, and the re-subscribed filters bring what is published next.
+    broker.restart().expect("broker restarts on its port");
+    let new = spend("team", "brenn", "atlas", 2.0);
+    let mut found = false;
+    for _ in 0..20 {
+        let mut seed = Seeder::new(broker.port).await;
+        seed.retain_json(t.account("brenn", "atlas", "team"), &new)
+            .await;
+        seed.settled().await;
+        if eventually(|| c.accounts().contains(&new)).await {
+            found = true;
+            break;
+        }
+    }
+    assert!(found, "the client never re-subscribed: {:?}", c.accounts());
+    assert!(c.accounts().contains(&old));
+}
+
+#[tokio::test]
+async fn usage_fetch_retained_ends_on_the_daemon_status() {
+    let broker = broker_or_skip!();
+    let u = Topics::new(PREFIX);
+    let mut seed = Seeder::new(broker.port).await;
+    for p in ["a", "b", "c"] {
+        seed.retain_json(u.snapshot(p), &snap(p)).await;
+    }
+    seed.retain_json(
+        u.daemon_throttle(),
+        &ThrottlePayload {
+            spacing_s: 120,
+            consecutive_ok: 3,
+            rate_limit_hits: 1,
+            last_api_at: None,
+            published_at: Timestamp::from_second(1000).unwrap(),
+        },
+    )
+    .await;
+    seed.put(u.daemon_status(), true, "online").await;
+    seed.settled().await;
+
+    let mut uc = UsageClient::connect(client_config(broker.port))
+        .await
+        .unwrap();
+    let start = std::time::Instant::now();
+    let events = uc
+        .fetch_retained(Duration::from_secs(1), Duration::from_secs(5))
+        .await
+        .unwrap();
+    let took = start.elapsed();
+    assert!(took < ROUND_TRIP, "the read waited {took:?}");
+    let snapshots = events
+        .iter()
+        .filter(|e| matches!(e, Event::Snapshot(_)))
+        .count();
+    assert_eq!(snapshots, 3, "{events:?}");
+    assert!(events.iter().any(|e| matches!(e, Event::Throttle(_))));
+    assert!(events.iter().any(|e| matches!(e, Event::DaemonStatus(_))));
 }

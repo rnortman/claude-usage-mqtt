@@ -11,6 +11,7 @@
 //! | `<p>/agents/<pub>/<h>/session/<id>`    | yes, with an MQTT 5 expiry        | [`SessionRecord`] |
 //! | `<p>/agents/<pub>/<h>/ended`           | no                                | [`SessionRecord`] |
 //! | `<p>/agents/<pub>/<h>/account/<acct>`  | yes, no expiry                    | [`AccountSpend`]  |
+//! | `<p>/agents/<pub>/<h>/sync`            | no                                | opaque marker     |
 //!
 //! A running session's record is heartbeated by its publisher and expires on
 //! the broker when the heartbeat stops, so what is retained under `session/`
@@ -65,6 +66,12 @@ impl AgentTopics {
         )
     }
 
+    /// Non-retained: an opaque marker a client publishes to itself to find
+    /// the end of its retained flush. Readers ignore it.
+    pub fn sync(&self, publisher: &str, host: &str) -> String {
+        format!("{}/agents/{publisher}/{host}/sync", self.prefix)
+    }
+
     /// Every running session of every publisher and host.
     pub fn sessions_filter(&self) -> String {
         format!("{}/agents/+/+/session/+", self.prefix)
@@ -108,6 +115,10 @@ impl AgentTopics {
                 host: owned(1),
                 account: owned(3),
             },
+            [_, _, "sync"] => ParsedAgentTopic::Sync {
+                publisher: owned(0),
+                host: owned(1),
+            },
             _ => return None,
         })
     }
@@ -129,6 +140,10 @@ pub enum ParsedAgentTopic {
         publisher: String,
         host: String,
         account: String,
+    },
+    Sync {
+        publisher: String,
+        host: String,
     },
 }
 
@@ -490,6 +505,7 @@ mod tests {
             t.account("ccc", "atlas", "team"),
             "claude/usage/agents/ccc/atlas/account/team"
         );
+        assert_eq!(t.sync("ccc", "atlas"), "claude/usage/agents/ccc/atlas/sync");
         assert_eq!(t.publisher_root("ccc"), "claude/usage/agents/ccc");
         assert_eq!(
             AgentTopics::new("claude/usage/").ended("b", "h"),
@@ -531,6 +547,13 @@ mod tests {
                 account: "team".into()
             })
         );
+        assert_eq!(
+            t.parse(&t.sync("ccc", "atlas")),
+            Some(ParsedAgentTopic::Sync {
+                publisher: "ccc".into(),
+                host: "atlas".into()
+            })
+        );
     }
 
     #[test]
@@ -546,6 +569,8 @@ mod tests {
             "claude/usage/agents/ccc//ended",
             "claude/usage/agents//atlas/ended",
             "claude/usage/agents/ccc/atlas/account/",
+            "claude/usage/agents/ccc/atlas/sync/x",
+            "claude/usage/agents/ccc//sync",
             "claude/usage/agents/ccc/atlas",
             "claude/usage/agents/ccc",
             "claude/usage/agents/",
@@ -564,6 +589,7 @@ mod tests {
             t.session("ccc", "atlas", "x"),
             t.ended("ccc", "atlas"),
             t.account("ccc", "atlas", "team"),
+            t.sync("ccc", "atlas"),
         ] {
             assert_eq!(u.parse(&topic), None::<ParsedTopic>, "{topic}");
             assert_eq!(u.profile_of(&topic), None, "{topic}");

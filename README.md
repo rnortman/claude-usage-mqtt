@@ -576,7 +576,7 @@ running and what they have spent on each account. The daemon neither reads,
 writes nor clears it. **This section is the contract**: a tool that cannot
 link the crates (its own MQTT client, a WASM guest) implements it from here.
 `claude-usage-mqtt-core` (`AgentTopics`, `SessionRecord`, `AccountSpend`,
-`total_usd`, `exhausted`, `exhausted_buckets`) and `claude-usage-mqtt-client` (`AgentClient`) are
+`total_usd`, `exhausted`, `exhausted_buckets`) and `claude-usage-mqtt-client` (`TreeClient`) are
 one implementation of it.
 
 The tree requires an **MQTT 5 broker**: liveness rests on message expiry.
@@ -592,6 +592,7 @@ tool (`ccc`, `brenn`); `<h>` is the host; `<id>` is a session id and
 | `<p>/agents/<pub>/<h>/session/<id>` | yes, with a message-expiry interval, while the session lives | session record, `state: "running"` |
 | `<p>/agents/<pub>/<h>/ended` | no | the final session record, `state: "ended"` |
 | `<p>/agents/<pub>/<h>/account/<account>` | yes, no expiry | account-spend record |
+| `<p>/agents/<pub>/<h>/sync` | no | an opaque marker a client publishes to itself to find the end of its retained flush; readers ignore it |
 
 Subscription filters: `<p>/agents/+/+/session/+` (what is running),
 `<p>/agents/+/+/ended` (what ends), `<p>/agents/+/+/account/+` (spend). All
@@ -780,16 +781,27 @@ quota every model draws on) and `fable` (the weekly Fable quota):
   publisher must have distinct host names, or their levels overwrite each
   other.
 
-### Reading account spend: publish your level first
+### Reading the retained tree: an ordering barrier
 
-A bounded read of retained account records has no end-of-retained signal, so
-it ends on a quiet gap (quiesce) that starts at the first record — and a read
-of an *empty* accounts subtree runs to its timeout. So **a publisher that
-reads account spend publishes its own level first**: its record for each
-account it budgets, a zero level included, waits for the PUBACKs, then
-subscribes. The broker then holds at least that record and the read ends on
-quiesce. A dashboard is a streaming subscriber and has no bounded read to
-protect.
+The broker sends no end-of-retained signal, but it queues a subscription's
+retained messages when it handles the SUBSCRIBE, and delivers one client's
+messages in the order it queued them. So a reader subscribes to its filters
+one at a time, in order, and treats a message under its **last** filter as
+the barrier: when it arrives, every earlier filter's retained messages have
+arrived before it. Two barriers serve, and need no quiet period:
+
+- **The daemon's status.** `<p>/daemon/status` is always retained, `online`
+  or `offline` by last will. Subscribed last and alone, its arrival ends the
+  read. Needs only read access.
+- **The reader's own marker.** A publisher subscribes to its
+  `<p>/agents/<pub>/<h>/sync` last and publishes a marker there, QoS 1, not
+  retained, unique to the read. Its echo ends the read on a broker where no
+  daemon has ever run. Needs the publisher's write access.
+
+The daemon's own startup uses the same ordering (`<p>/daemon/sync`).
+`claude-usage-mqtt-client`'s `TreeClient` and `UsageClient::fetch_retained`
+implement it. A dashboard is a streaming subscriber and has no bounded read to
+end.
 
 ## Reading the data
 
@@ -804,8 +816,9 @@ crates.io:
   The daemon and the client both depend on it, so the wire format cannot drift.
 - **`claude-usage-mqtt-client`** — a small client library (`UsageClient` with
   `next_event` / `fetch_retained`, and a typed `Event` per topic; and
-  `AgentClient`, which publishes into the agent tree and reads account spend
-  back) plus a `claude-usage` CLI for shell scripts:
+  `TreeClient`, one connection that caches the usage tree and every host's
+  account records, answers reads from that cache, and publishes into the
+  agent tree) plus a `claude-usage` CLI for shell scripts:
 
   ```sh
   claude-usage snapshot          # retained tree -> JSON

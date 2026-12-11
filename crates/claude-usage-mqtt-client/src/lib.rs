@@ -8,15 +8,14 @@
 //! events forever; [`UsageClient::fetch_retained`] collects the current retained
 //! tree once and returns.
 //!
-//! [`AgentClient`] publishes into the agent tree (`<prefix>/agents/`) and
-//! reads account spend back; see [`agents`].
+//! [`TreeClient`] holds one connection that caches every topic its filters
+//! subscribe, usage tree and agent tree alike, answers reads from that cache,
+//! and publishes into the agent tree (`<prefix>/agents/`); see [`tree`].
 
-pub mod agents;
 pub mod config;
-pub use agents::{
-    AgentClient, AgentClientConfig, AgentError, DEFAULT_SESSION_TTL_S, MIN_SESSION_TTL_S,
-};
+pub mod tree;
 pub use config::load_client_config;
+pub use tree::{DEFAULT_SESSION_TTL_S, MIN_SESSION_TTL_S, TreeClient, TreeClientConfig, TreeError};
 
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -166,12 +165,13 @@ pub(crate) async fn open(cfg: &ClientConfig) -> Result<(AsyncClient, EventLoop),
 pub(crate) type Received = (String, Vec<u8>);
 
 /// The latest payload per topic from `rx`, in order of first sight, gathered
-/// until `quiesce` passes with no new message, `timeout` expires, or `rx`
-/// closes.
+/// until a message on `barrier` arrives (and is kept), `quiesce` passes with
+/// no new message, `timeout` expires, or `rx` closes.
 pub(crate) async fn collect_retained(
     rx: &mut mpsc::UnboundedReceiver<Received>,
     quiesce: Duration,
     timeout: Duration,
+    barrier: Option<&str>,
 ) -> Vec<Received> {
     let mut order: Vec<String> = Vec::new();
     let mut latest: HashMap<String, Vec<u8>> = HashMap::new();
@@ -193,10 +193,14 @@ pub(crate) async fn collect_retained(
             msg = rx.recv() => match msg {
                 None => break,
                 Some((topic, payload)) => {
+                    let done = barrier == Some(topic.as_str());
                     if !latest.contains_key(&topic) {
                         order.push(topic.clone());
                     }
                     latest.insert(topic, payload);
+                    if done {
+                        break;
+                    }
                 }
             },
         }
@@ -215,6 +219,81 @@ pub(crate) fn skip_undecodable(e: &ClientError) {
     eprintln!("skipping undecodable retained topic: {e}");
 }
 
+/// Decode one usage-tree message. `Ok(None)` for a topic with no public
+/// meaning (bookkeeping, sync, unknown shapes, anything outside `topics`) and
+/// for a profile topic's retained delete.
+pub(crate) fn decode_usage(
+    topics: &Topics,
+    topic: &str,
+    payload: &[u8],
+) -> Result<Option<Event>, ClientError> {
+    let Some(parsed) = topics.parse(topic) else {
+        return Ok(None);
+    };
+    // An empty payload on a profile topic is MQTT's retained-delete: the
+    // daemon withdraws a profile's whole retained tree when that profile
+    // leaves its config. A withdrawal is not an event — decoding "" as
+    // content would report a bogus `auth = unknown` and raise BadPayload on
+    // every other topic of the departing profile.
+    if payload.is_empty() && topics.profile_of(topic).is_some() {
+        return Ok(None);
+    }
+    let bad = |source| ClientError::BadPayload {
+        topic: topic.to_string(),
+        source,
+    };
+    let ev = match parsed {
+        ParsedTopic::DaemonStatus => {
+            Event::DaemonStatus(String::from_utf8_lossy(payload).to_string())
+        }
+        ParsedTopic::DaemonThrottle => {
+            Event::Throttle(serde_json::from_slice(payload).map_err(bad)?)
+        }
+        ParsedTopic::Auth { profile } => {
+            let s = String::from_utf8_lossy(payload);
+            Event::Auth {
+                profile,
+                // FromStr is infallible: an unknown value becomes Unknown.
+                state: AuthState::from_str(s.trim()).unwrap(),
+            }
+        }
+        ParsedTopic::Snapshot { .. } => {
+            Event::Snapshot(serde_json::from_slice(payload).map_err(bad)?)
+        }
+        // The scalar topics carry a bare value (not JSON): a plain number and
+        // an RFC 3339 timestamp, respectively — so parse the text directly.
+        ParsedTopic::WindowUtilization { profile, key } => {
+            let s = String::from_utf8_lossy(payload);
+            let value = s
+                .trim()
+                .parse::<f64>()
+                .map_err(|e| bad(<serde_json::Error as serde::de::Error>::custom(e)))?;
+            Event::WindowUtilization {
+                profile,
+                key,
+                value,
+            }
+        }
+        ParsedTopic::WindowResetsAt { profile, key } => {
+            let s = String::from_utf8_lossy(payload);
+            let at = s
+                .trim()
+                .parse::<Timestamp>()
+                .map_err(|e| bad(<serde_json::Error as serde::de::Error>::custom(e)))?;
+            Event::WindowResetsAt { profile, key, at }
+        }
+        ParsedTopic::ResetPing { .. } => {
+            Event::ResetPing(serde_json::from_slice(payload).map_err(bad)?)
+        }
+        ParsedTopic::ResetNext { .. } => {
+            Event::ResetNext(serde_json::from_slice(payload).map_err(bad)?)
+        }
+        // Not public schema — ignored.
+        ParsedTopic::Bookkeeping { .. } | ParsedTopic::Sync => return Ok(None),
+    };
+    Ok(Some(ev))
+}
+
 pub struct UsageClient {
     client: AsyncClient,
     topics: Topics,
@@ -230,8 +309,8 @@ impl Drop for UsageClient {
 }
 
 impl UsageClient {
-    /// Connect and subscribe to the usage tree, [`Topics::usage_filters`].
-    /// Retained values begin arriving immediately. The agent tree is not
+    /// Connect and subscribe to the usage tree, [`Topics::usage_filters`], in
+    /// order. Retained values begin arriving immediately. The agent tree is not
     /// subscribed: its heartbeats would restart
     /// [`UsageClient::fetch_retained`]'s quiesce clock.
     pub async fn connect(cfg: ClientConfig) -> Result<Self, ClientError> {
@@ -288,7 +367,7 @@ impl UsageClient {
     pub async fn next_event(&mut self) -> Result<Event, ClientError> {
         loop {
             let (topic, payload) = self.rx.recv().await.ok_or(ClientError::Closed)?;
-            match self.decode(&topic, &payload) {
+            match decode_usage(&self.topics, &topic, &payload) {
                 Ok(Some(ev)) => return Ok(ev),
                 Ok(None) => continue,
                 Err(e) => return Err(e),
@@ -296,19 +375,23 @@ impl UsageClient {
         }
     }
 
-    /// Collect the retained tree once. Gathers until `quiesce` passes with no new
-    /// message or `timeout` expires, then returns the latest value per topic.
+    /// Collect the retained tree once, then return the latest value per
+    /// topic. Ends as soon as the daemon's retained status arrives.
     ///
-    /// A read-only subscriber has no "retained flush complete" signal from the
-    /// broker — the daemon's own rehydrate uses a publish-echo barrier that needs
-    /// write access. A quiesce window is the honest read-only equivalent; the
-    /// timeout bounds it.
+    /// The status is subscribed last and alone ([`Topics::usage_filters`]). A
+    /// broker queues a subscription's retained messages when it handles the
+    /// SUBSCRIBE and delivers a client's messages in the order it queued them,
+    /// so when the status arrives every other usage topic's retained message
+    /// has arrived before it. Without a status, when no daemon has ever run under this prefix, the
+    /// read falls back to ending when `quiesce` passes with no new message or
+    /// `timeout` expires.
     pub async fn fetch_retained(
         &mut self,
         quiesce: Duration,
         timeout: Duration,
     ) -> Result<Vec<Event>, ClientError> {
-        let latest = collect_retained(&mut self.rx, quiesce, timeout).await;
+        let status = self.topics.daemon_status();
+        let latest = collect_retained(&mut self.rx, quiesce, timeout, Some(&status)).await;
 
         // A single undecodable retained payload (stale schema, hand-published
         // junk) must not discard the rest of the tree; skip it and report it to
@@ -316,81 +399,13 @@ impl UsageClient {
         // contract that the streaming path already honors.
         let mut out = Vec::new();
         for (topic, payload) in latest {
-            match self.decode(&topic, &payload) {
+            match decode_usage(&self.topics, &topic, &payload) {
                 Ok(Some(ev)) => out.push(ev),
                 Ok(None) => {}
                 Err(e) => skip_undecodable(&e),
             }
         }
         Ok(out)
-    }
-
-    fn decode(&self, topic: &str, payload: &[u8]) -> Result<Option<Event>, ClientError> {
-        let Some(parsed) = self.topics.parse(topic) else {
-            return Ok(None);
-        };
-        // An empty payload on a profile topic is MQTT's retained-delete: the
-        // daemon withdraws a profile's whole retained tree when that profile
-        // leaves its config. A withdrawal is not an event — decoding "" as
-        // content would report a bogus `auth = unknown` and raise BadPayload on
-        // every other topic of the departing profile.
-        if payload.is_empty() && self.topics.profile_of(topic).is_some() {
-            return Ok(None);
-        }
-        let bad = |source| ClientError::BadPayload {
-            topic: topic.to_string(),
-            source,
-        };
-        let ev = match parsed {
-            ParsedTopic::DaemonStatus => {
-                Event::DaemonStatus(String::from_utf8_lossy(payload).to_string())
-            }
-            ParsedTopic::DaemonThrottle => {
-                Event::Throttle(serde_json::from_slice(payload).map_err(bad)?)
-            }
-            ParsedTopic::Auth { profile } => {
-                let s = String::from_utf8_lossy(payload);
-                Event::Auth {
-                    profile,
-                    // FromStr is infallible: an unknown value becomes Unknown.
-                    state: AuthState::from_str(s.trim()).unwrap(),
-                }
-            }
-            ParsedTopic::Snapshot { .. } => {
-                Event::Snapshot(serde_json::from_slice(payload).map_err(bad)?)
-            }
-            // The scalar topics carry a bare value (not JSON): a plain number and
-            // an RFC 3339 timestamp, respectively — so parse the text directly.
-            ParsedTopic::WindowUtilization { profile, key } => {
-                let s = String::from_utf8_lossy(payload);
-                let value = s
-                    .trim()
-                    .parse::<f64>()
-                    .map_err(|e| bad(<serde_json::Error as serde::de::Error>::custom(e)))?;
-                Event::WindowUtilization {
-                    profile,
-                    key,
-                    value,
-                }
-            }
-            ParsedTopic::WindowResetsAt { profile, key } => {
-                let s = String::from_utf8_lossy(payload);
-                let at = s
-                    .trim()
-                    .parse::<Timestamp>()
-                    .map_err(|e| bad(<serde_json::Error as serde::de::Error>::custom(e)))?;
-                Event::WindowResetsAt { profile, key, at }
-            }
-            ParsedTopic::ResetPing { .. } => {
-                Event::ResetPing(serde_json::from_slice(payload).map_err(bad)?)
-            }
-            ParsedTopic::ResetNext { .. } => {
-                Event::ResetNext(serde_json::from_slice(payload).map_err(bad)?)
-            }
-            // Not public schema — ignored.
-            ParsedTopic::Bookkeeping { .. } | ParsedTopic::Sync => return Ok(None),
-        };
-        Ok(Some(ev))
     }
 
     /// The prefix this client is subscribed under.
@@ -415,8 +430,13 @@ mod tests {
         tx.send(("b".to_string(), b"2".to_vec())).unwrap();
         tx.send(("a".to_string(), b"3".to_vec())).unwrap();
         let start = std::time::Instant::now();
-        let got =
-            collect_retained(&mut rx, Duration::from_millis(50), Duration::from_secs(5)).await;
+        let got = collect_retained(
+            &mut rx,
+            Duration::from_millis(50),
+            Duration::from_secs(5),
+            None,
+        )
+        .await;
         assert!(start.elapsed() < Duration::from_secs(2));
         assert_eq!(
             got,
@@ -435,9 +455,35 @@ mod tests {
             &mut rx,
             Duration::from_millis(10),
             Duration::from_millis(200),
+            None,
         )
         .await;
         assert!(got.is_empty());
         assert!(start.elapsed() >= Duration::from_millis(200));
+    }
+
+    #[tokio::test]
+    async fn collect_retained_ends_on_its_barrier_with_the_quiesce_still_running() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(("a".to_string(), b"1".to_vec())).unwrap();
+        tx.send(("status".to_string(), b"online".to_vec())).unwrap();
+        // Sent after the barrier: not collected.
+        tx.send(("b".to_string(), b"2".to_vec())).unwrap();
+        let start = std::time::Instant::now();
+        let got = collect_retained(
+            &mut rx,
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+            Some("status"),
+        )
+        .await;
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            got,
+            vec![
+                ("a".to_string(), b"1".to_vec()),
+                ("status".to_string(), b"online".to_vec())
+            ]
+        );
     }
 }

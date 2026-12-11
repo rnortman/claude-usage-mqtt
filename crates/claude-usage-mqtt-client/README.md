@@ -6,22 +6,31 @@ the broker without re-encoding the topic tree or payload structs.
 
 The library exposes `UsageClient` (connect, `next_event`, `fetch_retained`) and
 a typed `Event` per public topic. `UsageClient` is read-only and subscribes to
-the usage tree only (`<prefix>/daemon/#`, `<prefix>/profile/#`).
+the usage tree only (`Topics::usage_filters`: `<prefix>/profile/#`,
+`<prefix>/daemon/throttle`, then `<prefix>/daemon/status`).
+`fetch_retained` returns as soon as the daemon's retained status arrives; its
+quiet period is only the fallback when no daemon has ever run.
 
-`AgentClient` publishes into the agent tree (`<prefix>/agents/`) as one
-publisher on one host, configured by `AgentClientConfig` (a `ClientConfig`,
-`publisher`, `host`, `session_ttl_s`, default 90): `put_session` (retained,
-with an MQTT 5 expiry, heartbeated by the client every third of the TTL and
-republished on reconnect), `end_session` (the final record on `ended`, then
-the retained record withdrawn), `put_account` (retained, no expiry),
-`fetch_accounts` (one retained read of every publisher's account records;
-it fails with `ClientError::Connect` if the connection drops mid-read),
-`flush` (wait for every PUBACK; `AgentError::Refused` when the broker refused
-a publish, `AgentError::Lost` when a dropped connection took unacknowledged
-publishes with it, which are not re-sent, `AgentError::Timeout` at the
-deadline) and `disconnect`. Before
-`fetch_accounts`, publish your own level and `flush`, so the read ends on
-quiesce. The tree needs an MQTT 5 broker.
+`TreeClient` is one connection, configured by `TreeClientConfig` (a
+`ClientConfig`, `publisher`, `host`, `session_ttl_s` default 90, `filters`,
+`ready_topics`, `sync`). It caches the latest message on every topic its
+`filters` subscribe (in order, again on every reconnect), and reads that cache
+without touching the network: `usage()` (the decoded usage-tree values; a
+reset ping is an event, not state, and is left to `UsageClient::next_event`)
+and `accounts()` (every publisher's and host's account records). `ready()`
+resolves when the first view is complete: a topic of `ready_topics` (each
+under the last filter alone, typically the daemon's status) has arrived, or
+with `sync` the client's own marker on `<prefix>/agents/<pub>/<h>/sync` has
+come back. Either means every earlier filter's retained messages have arrived;
+no quiet period is waited out. It also publishes into the agent tree as one
+publisher on one host: `put_session` (retained, with an MQTT 5 expiry,
+heartbeated by the client every third of the TTL and republished on
+reconnect), `end_session` (the final record on `ended`, then the retained
+record withdrawn), `put_account` (retained, no expiry), `flush` (wait for
+every PUBACK; `TreeError::Refused` when the broker refused a publish,
+`TreeError::Lost` when a dropped connection took unacknowledged publishes with
+it, which are not re-sent, `TreeError::Timeout` at the deadline) and
+`disconnect`. The tree needs an MQTT 5 broker.
 
 The `claude-usage` binary is a thin veneer for shell scripts:
 

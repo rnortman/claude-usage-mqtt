@@ -92,11 +92,18 @@ impl Topics {
     }
 
     /// Subscription covering the usage tree: every topic the builders above
-    /// produce, and nothing of the agent tree.
-    pub fn usage_filters(&self) -> [String; 2] {
+    /// produce but [`Topics::sync`], and nothing of the agent tree. Subscribe
+    /// in this order.
+    ///
+    /// The daemon's status is subscribed last and alone, so its retained
+    /// message arriving marks the end of every other usage topic's retained
+    /// flush. `daemon/sync` is not covered: it is the daemon's own barrier and
+    /// carries nothing for a consumer.
+    pub fn usage_filters(&self) -> [String; 3] {
         [
-            format!("{}/daemon/#", self.prefix),
             format!("{}/profile/#", self.prefix),
+            self.daemon_throttle(),
+            self.daemon_status(),
         ]
     }
 
@@ -271,18 +278,31 @@ mod tests {
     #[test]
     fn usage_filters_cover_every_builder_and_no_agent_topic() {
         let t = t();
-        let stems: Vec<String> = t
-            .usage_filters()
-            .iter()
-            .map(|f| f.strip_suffix('#').unwrap().to_string())
-            .collect();
-        let covered = |topic: &str| stems.iter().any(|s| topic.starts_with(s.as_str()));
+        let filters = t.usage_filters();
+        assert_eq!(
+            filters,
+            [
+                "claude/usage/profile/#".to_string(),
+                "claude/usage/daemon/throttle".to_string(),
+                "claude/usage/daemon/status".to_string(),
+            ]
+        );
+        // Each filter is a literal topic or a `<stem>#` wildcard.
+        let covered = |topic: &str| {
+            filters.iter().any(|f| match f.strip_suffix('#') {
+                Some(stem) => topic.starts_with(stem),
+                None => topic == f,
+            })
+        };
         let mut topics = profile_topics(&t, "work");
-        topics.extend([t.daemon_status(), t.daemon_throttle(), t.sync()]);
+        topics.extend([t.daemon_status(), t.daemon_throttle()]);
         for topic in &topics {
             assert!(covered(topic), "{topic}");
         }
+        assert!(!covered(&t.sync()));
         assert!(!covered("claude/usage/agents/ccc/atlas/account/team"));
+        // The status is last, and only it matches the last filter.
+        assert_eq!(filters.last(), Some(&t.daemon_status()));
     }
 
     #[test]
