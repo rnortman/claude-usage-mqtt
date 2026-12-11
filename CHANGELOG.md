@@ -4,6 +4,8 @@ All notable changes to claude-usage-mqtt are documented in this file.
 
 ## Unreleased
 
+## 0.6.0 — 2026-12-11
+
 - **Reading the retained tree no longer waits out a quiet period.**
   `claude-usage snapshot` and `get` used to wait until the broker had been
   silent for the quiet period (`quiesce`, 1.5 s by default) after the first
